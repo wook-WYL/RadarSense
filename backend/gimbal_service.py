@@ -8,6 +8,7 @@ API) supplies a desired bearing in degrees; this task applies the MATLAB
 from __future__ import annotations
 
 import math
+import os
 import time
 import threading
 
@@ -56,12 +57,22 @@ class SerialTransport:
         self.port = None
         self.open_trace: list[str] = []
         self.handshake_warning = ""
+        self._device_path = None
+        self._device_identity = None
 
     def open(self) -> None:
         self.open_trace = []
         self.handshake_warning = ""
         # pyserial defaults are 8 data bits, no parity, 1 stop bit, no flow control.
         self.port = serial.Serial(self.port_name, self.cfg.baudrate, timeout=0, write_timeout=0.5)
+        # Remember the node identity so a removed or re-enumerated USB device is
+        # detected even while the process still holds the old (deleted) fd.
+        self._device_path = os.path.realpath(self.port_name)
+        try:
+            st = os.stat(self._device_path)
+            self._device_identity = (st.st_dev, st.st_ino, st.st_rdev)
+        except OSError:
+            self._device_identity = None
         self.open_trace.append("serial opened")
         # MATLAB v4.2: release DTR first, then RTS, flush, wait for MCU boot, flush.
         if self.cfg.release_dtr:
@@ -110,6 +121,38 @@ class SerialTransport:
             return b""
         return bytes(self.port.read(4096) or b"")
 
+    def check_health(self) -> tuple[bool, str | None]:
+        """Cheap Linux hot-unplug check, safe to call while idle.
+
+        An open USB-serial fd can survive after the USB device is removed; the
+        old code only noticed on the next write, so an idle gimbal stayed
+        'connected'. Check the configured path, the fd and the original node
+        identity so unplug and unplug/replug both invalidate the link.
+        """
+        if self.port is None or not getattr(self.port, "is_open", False):
+            return False, "gimbal serial port is not open"
+        if not os.path.exists(self.port_name):
+            return False, f"gimbal serial path is gone: {self.port_name}"
+        try:
+            fd = self.port.fileno()
+            if fd < 0:
+                return False, "gimbal serial file descriptor is invalid"
+            os.fstat(fd)
+        except (OSError, ValueError) as exc:
+            return False, f"gimbal serial descriptor is stale: {exc}"
+        if self._device_path is not None:
+            try:
+                st = os.stat(self._device_path)
+            except OSError as exc:
+                return False, f"gimbal serial device disappeared: {self._device_path} ({exc.strerror})"
+            if self._device_identity is not None and (st.st_dev, st.st_ino, st.st_rdev) != self._device_identity:
+                return False, f"gimbal serial device changed or re-enumerated: {self._device_path}"
+        try:
+            self.port.in_waiting  # ioctl(FIONREAD): surfaces EIO/ENXIO on dead links
+        except Exception as exc:
+            return False, f"gimbal serial ioctl failed: {exc}"
+        return True, None
+
     def close(self) -> None:
         port, self.port = self.port, None
         if port is not None:
@@ -151,6 +194,7 @@ class GimbalService(threading.Thread):
         self._last_command = None
         self._last_ack = None
         self._last_frame = None
+        self._last_disconnect_reason = None
 
     # ---------------------------- public API ----------------------------
     def status(self) -> dict:
@@ -184,6 +228,7 @@ class GimbalService(threading.Thread):
                 "detection": summary,
                 "serial_open_trace": list(self._open_trace),
                 "handshake_warning": self._handshake_warning,
+                "last_disconnect_reason": self._last_disconnect_reason,
             }
 
     def detect_ports(self) -> dict:
@@ -267,7 +312,7 @@ class GimbalService(threading.Thread):
         except Exception as exc:
             with self._lock:
                 self._port = None
-                self._state = "error"
+                self._state = "disconnected"
                 self._error = f"open gimbal port {selected!r} failed: {exc}"
                 self._open_trace = list(getattr(locals().get("transport"), "open_trace", []) or [])
             return False
@@ -282,7 +327,7 @@ class GimbalService(threading.Thread):
             self._handshake_warning = transport.handshake_warning
         return True
 
-    def _drop_transport(self, message: str) -> None:
+    def _drop_transport(self, message: str, state: str = "disconnected") -> None:
         transport = self._transport
         self._transport = None
         if transport is not None:
@@ -292,8 +337,9 @@ class GimbalService(threading.Thread):
                 pass
         with self._lock:
             self._port = None
-            self._state = "error"
+            self._state = state
             self._error = message
+            self._last_disconnect_reason = message
             self._parser = FrameStreamParser()
 
     # ----------------------------- IO helpers -----------------------------
@@ -361,7 +407,11 @@ class GimbalService(threading.Thread):
                 self._drop_transport(f"gimbal serial write failed: {exc}")
                 return False
             started = time.monotonic()
-            result = self._wait_ack(transport, expected_type, seq, expected_angle, timeout_s)
+            try:
+                result = self._wait_ack(transport, expected_type, seq, expected_angle, timeout_s)
+            except Exception as exc:
+                self._drop_transport(f"gimbal serial read failed: {exc}")
+                return False
             if result is not None:
                 result["latency_ms"] = round((time.monotonic() - started) * 1000.0, 3)
                 result["attempt"] = attempt + 1
@@ -433,6 +483,17 @@ class GimbalService(threading.Thread):
                                 self._target_updated = None
                         last_tick = time.monotonic()
                         self.stop_event.wait(min(tick, max(0.02, next_detect - time.monotonic())))
+                        continue
+                health_check = getattr(self._transport, "check_health", None)
+                if callable(health_check):
+                    try:
+                        alive, reason = health_check()
+                    except Exception as exc:
+                        alive, reason = False, f"gimbal serial health check failed: {exc}"
+                    if not alive:
+                        self._drop_transport(reason or "gimbal serial link lost")
+                        next_detect = 0.0
+                        last_tick = time.monotonic()
                         continue
                 now = time.monotonic()
                 dt = max(now - last_tick, 1e-3)
