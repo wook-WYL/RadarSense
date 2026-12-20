@@ -1,766 +1,141 @@
 # RadarSense 开发与二次开发文档
 
-[项目首页](./README.md) · [用户使用手册](./USER_GUIDE.md)
+> 更新：2026-12-20，适用 `feature/raspberry-pi-integration` 当前进度。本文替代原 P5-A 版开发说明中已过时的“云台未实现 / 旧安装几何 / 无跟踪”等内容。配套文档：[README](./README.md)、[用户手册](./USER_GUIDE.md)、[云台串口与自动识别](./docs/gimbal_serial.md)、[可插拔跟踪 B/D](./docs/tracking.md)、[实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)、[跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。阶段一历史快照 [RADARSENSE_PROJECT_ASSESSMENT.md](./RADARSENSE_PROJECT_ASSESSMENT.md) 中“云台未实现/旧几何”只代表当时基线。
 
-本文描述当前 P5-A。需要改代码时先按[文件索引](#工程目录与模块职责)找入口。准备对接云台时先读[空间定义](#双雷达统一坐标系)和[控制接入建议](#舵机及控制模块二次开发)。规划内容均单独标明。
+## 1. 当前架构与技术栈
 
-> **阶段二更新（2026-12-20）**：下文是 P5-A 基线说明。新增的 MATLAB 兼容云台协议、`/api/gimbal/*`、Linux 串口自动识别见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)；`backend/geometry.py` 已支持 MATLAB 推荐基准的 `origin_mode: front_center`（44×15 mm 封装、前端面原点）及可选 `reference`/宽度字段，实物安装仍需验证；跟踪方案选型见 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)；B/D 跟踪已实现（`backend/tracking/`，默认 B、可切 D、D 可逐帧回退 B），见 [docs/tracking.md](./docs/tracking.md)；实物部署与标定见 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。下文“当前无云台实现”“旧几何/旧配置”等段落仅代表基线历史。
-
-**目录**
-
-1. [系统架构](#系统架构)
-2. [工程目录与模块职责](#工程目录与模块职责)
-3. [开发环境搭建](#开发环境搭建)
-4. [LD2450 通信协议](#ld2450-通信协议)
-5. [双雷达统一坐标系](#双雷达统一坐标系)
-6. [后端数据采集及运行机制](#后端数据采集及运行机制)
-7. [完整接口文档](#完整接口文档)
-8. [核心数据结构](#核心数据结构)
-9. [前端架构](#前端架构)
-10. [配置参数全表](#配置参数全表)
-11. [数据存储与历史兼容](#数据存储与历史兼容)
-12. [舵机及控制模块二次开发](#舵机及控制模块二次开发)
-13. [GitHub 双人协作开发流程](#github-双人协作开发流程)
-14. [开发验收清单](#开发验收清单)
-
-## 系统架构
-
-### 总体软件架构
-
-```mermaid
-flowchart TB
-  YAML["完整 YAML 文件"] --> Main["backend.main / create_app"]
-  Main --> Geo["geometry 计算固定模型"]
-  Main --> Life["lifespan 进程与设备管理"]
-  Life --> RA["Radar A 线程"]
-  Life --> RB["Radar B 线程"]
-  Life --> Cam["Camera 线程"]
-  Geo --> Store["Store"]
-  RA --> Store
-  RB --> Store
-  Store --> Disk[("sessions 与 captures")]
-  Life --> API["FastAPI 路由"]
-  Cam --> API
-  Store --> API
-  RA --> API
-  RB --> API
-  Dist["frontend/dist"] --> API
-  API <-->|HTTP 与 WS| UI["浏览器 React"]
+```text
+LD2450 A/B ─> backend.radar: Radar 线程（pyserial/解析/坐标仅局部）
+                   └─> Store.receive: project→全局坐标/时间戳/记录/latest
+H65 USB ───> backend.camera: Worker 线程 V4L2 采集、JPEG 缓存
+                                      │
+FastAPI backend.main.create_app/lifespan: 装配/管理所有线程与路由
+  ├─ HTTP/WS（原监测、快照、视频、抓拍、记录/回放/导出）
+  ├─ /api/geometry ─ backend.geometry（MATLAB v4.2 基准/前端面原点）
+  ├─ /api/gimbal/* ─ GimbalService（独立线程）─ SerialTransport/LoopbackTransport ─ MCU/舵机虚拟/真实
+  │                    └─ backend.serial_detect（Linux USB 串口元数据排序/排除/歧义保护）
+  └─ /api/tracking/* ─ TrackingService（独立线程/10Hz 聚合雷达最新帧）
+                       └─ AlgorithmRegistry ─ B:CVKalmanTracker / D:RadialSpeedCVKalman（纯 NumPy）
+back.root/frontend/dist ── FastAPI 静态托管 React 前端
 ```
 
-### 雷达采集与前端展示
+- 运行环境：树莓派 5 Debian 12 ARM64；当前 venv `~/.venvs/radarsense` 实际 Python **3.13.5**（旧部署目标 3.11；README 原写 3.11，实际版本以 `python --version` 为准）。`requirements.txt` 精确版本：fastapi 0.168.3、uvicorn 0.58.0、websockets 17.4、pyserial 3.5、numpy 2.4.6、opencv-python-headless 5.1.0.95、PyYAML 6.0.5。`pip check` 通过。
+- 前端：React 19.3.1、TypeScript 5.9.3、Vite 7.3.8、ECharts 6.1.0、lossless-json、lucide-react；当前 Node v20.19.2/npm 9.2.0 可 `npm run check`、`npm run build`（Vite 支持 ^20.19.0 或 >=22.12.0；旧文档的推荐22.22不是硬限制）。
+- 无硬件测试框架：Python 标准库 `unittest`（`tests/`），不要求 pytest；当前 **35 项通过**。
 
-```mermaid
-flowchart LR
-  USB["每个 by-path 独立读取"] --> Feed["Parser.feed 字节流重同步"]
-  Feed --> Parse["parse / decode 局部目标"]
-  Parse --> ID["Radar.acquire 补来源与帧号"]
-  ID --> Receive["Store.receive 投影并打时间戳"]
-  Receive -->|记录中| Log[("frames.jsonl")]
-  Receive --> Latest["该雷达 latest 与状态"]
-  Latest --> HTTP["快照 GET"]
-  Latest --> WS["每客户端按帧号推送最新帧"]
-  WS --> Hook["api.listen 与 useLive"]
-  Hook --> Samples["samples 按雷达和槽位回溯"]
-  Samples --> SVG["Fan 或 Unified 与目标表"]
-```
+## 2. 目录与文件职责
 
-### 记录与历史回放
-
-```mermaid
-flowchart TB
-  Start["开始记录"] --> Meta["Store.start 写几何快照与开始事件"]
-  Meta --> Frames["双路帧串行写入"]
-  Frames --> Stop["Store.stop 关闭并更新状态"]
-  Stop --> Files[("metadata.json / frames.jsonl / events.jsonl")]
-  Files --> Read["详情与帧分页接口"]
-  Files --> Export["按行生成 CSV"]
-  Read --> Exp["api.experiment"]
-  Photos["抓拍元数据"] -->|按 session_id 过滤| Exp
-  Exp --> Chart["Analytics 曲线与复核"]
-  Exp --> Clock["App.tick 与 stampAt"]
-  Clock --> Window["upper 与 windowAt"]
-  Window --> Replay["Monitor 历史轨迹"]
-  Clock --> Match["选择不晚于游标的最近照片"]
-```
-
-### 相机与抓拍
-
-```mermaid
-flowchart LR
-  H["H65 / V4L2"] --> Cap["Camera.acquire"]
-  Cap --> Buffer["最新原始帧与采集时间"]
-  Buffer --> Fresh{"Camera.jpeg 新鲜且可用"}
-  Fresh -->|否| Wait["流等待新帧，抓拍不可用"]
-  Fresh -->|是| Cache["编码锁与按时间戳共享的 JPEG"]
-  Cache --> Stream["MJPEG 分块响应"]
-  Cache --> Capture["Store.capture"]
-  Capture --> JPG[("JPEG 与 JSON")]
-  Capture -->|有当前实验| Event[("capture 事件")]
-  Stream --> Img["Picture 实时 img"]
-  JPG --> Review["按抓拍 ID 读取图片"]
-```
-
-## 工程目录与模块职责
-
-源码根目录由 [backend/main.py](./backend/main.py) 自身的位置确定。以下为正式文件。表中类型名与函数名可直接搜索。根目录遗留的独立试验脚本和虚拟环境不属于启动链。
-
-| 文件 | 核心入口、输入与输出 | 调用关系与变更影响 |
-|---|---|---|
-| [backend/__init__.py](./backend/__init__.py) | 空包入口，无业务函数 | 保持 `python -m backend.main` 的包布局 |
-| [backend/main.py](./backend/main.py) | `create_app(cfg)`、内部 `lifespan` 和各路由。配置 → ASGI 应用 | 装配 Store、Radar、Camera，负责锁、协议响应、静态页面及退出 |
-| [backend/radar.py](./backend/radar.py) | `decode`、`parse`、`Parser.feed`、`Worker`、`Radar.acquire`。串口字节 → 帧字典 | Worker 也供相机继承。符号、时间与状态变化影响实时及归档 |
-| [backend/camera.py](./backend/camera.py) | `Camera.acquire/fresh/jpeg`。V4L2 → 最新帧或 JPEG 三元组 | 同时服务视频与抓拍。修改锁或新鲜度影响全部客户端 |
-| [backend/geometry.py](./backend/geometry.py) | `geometry(config)` → 模型，`project(target, pose)` → 派生字段 | 前者在建应用时执行，后者由 Store 调用。影响显示和新实验 |
-| [backend/storage.py](./backend/storage.py) | `save/rows/export`、`Store.receive/start/stop/event/capture/status` | 帧、照片 → 文件及查询结果。影响历史兼容、性能与恢复 |
-| [config.yaml](./config.yaml) | 完整部署参数 | 在 Python 模块加载时读取，变更需重启 |
-| [requirements.txt](./requirements.txt) | Python 运行依赖精确版本 | 决定目标架构 wheel 可用性 |
-| [install.sh](./install.sh) | 选择或创建 venv，安装 wheel，执行 pip check | 只准备 Python 依赖 |
-| [start.sh](./start.sh) | 进入根目录并 exec Python | 启动进程、工作目录、虚拟环境及退出信号 |
-| [frontend/index.html](./frontend/index.html) | 根节点和模块入口 | Vite 生成 HTML 与指纹资源引用 |
-| [frontend/src/main.tsx](./frontend/src/main.tsx) | `createRoot` 挂载 App，引入 CSS | 影响整个页面入口 |
-| [frontend/src/App.tsx](./frontend/src/App.tsx) | `App`、`route`、`Selector`、内部 `select/nav/load/tick` | URL、实验 ID、时间轴 → Monitor 或延迟加载的 Analytics |
-| [frontend/src/Monitor.tsx](./frontend/src/Monitor.tsx) | `Monitor/useLive/Picture/Info/Timeline` | 实时帧或历史切片 → 雷达图、表格、视频、操作栏。Picture 也供分析页使用 |
-| [frontend/src/Radar.tsx](./frontend/src/Radar.tsx) | `Logo/Radar/Fan/Unified`，`point/polar/arc` | 槽位路径与位姿 → SVG。影响比例、边界、标签与点选 |
-| [frontend/src/Analytics.tsx](./frontend/src/Analytics.tsx) | `Analytics/Chart`，内部 `axes` 和触发方式格式化 | 实验及所选照片 → 指标、曲线、轨迹、复核和下载 |
-| [frontend/src/api.ts](./frontend/src/api.ts) | `decode/request/listen/experiment` 及状态、记录、图片、CSV 封装 | 文本 → 无损时间戳及页面数据。影响错误处理、翻页和重连 |
-| [frontend/src/types.ts](./frontend/src/types.ts) | `ID/Frame/Target/Device/Status/Session/Photo/Geometry/Experiment/Player` 等 | 供组件共享，类型只覆盖客户端所用字段 |
-| [frontend/src/playback.ts](./frontend/src/playback.ts) | `offset/upper/stampAt/windowAt/continuous/samples/inRange/describe` 等 | 时间、测量 → 时窗、轨迹、可见性和提示，Live 与 Replay 共用 |
-| [frontend/src/style.css](./frontend/src/style.css) | 全局变量、网格、状态、图形与媒体查询 | 调整尺寸需一起验证控制栏、图片与图表 |
-| [frontend/package.json](./frontend/package.json) | 依赖和 `dev/check/build` 脚本 | 驱动 npm 开发与构建 |
-| [frontend/package-lock.json](./frontend/package-lock.json) | 锁文件版本 3，记录解析依赖与完整性信息 | 由 npm ci 使用，依赖变更需一起审查 |
-| [frontend/tsconfig.json](./frontend/tsconfig.json) | ES2023、严格类型、Bundler 解析、noEmit | 覆盖 src 和 Vite 配置，产物由 Vite 生成 |
-| [frontend/vite.config.ts](./frontend/vite.config.ts) | `defineConfig`、React 插件及代理 | 决定开发端口和 HTTP、WS 目标，不改变正式监听 |
-| [.gitignore](./.gitignore) | Git 排除规则 | 避免运行数据、凭据及构建输出混入新提交 |
-
-## 开发环境搭建
-
-### 运行与开发依赖
-
-| 位置 | 依赖与职责 |
+| 文件/目录 | 职责/入口 |
 |---|---|
-| 树莓派 Python 3.11 | FastAPI 0.168.3、Uvicorn 0.58.0、websockets 17.4、pyserial 3.5、NumPy 2.4.6、opencv-python-headless 5.1.0.95、PyYAML 6.0.5 |
-| 浏览器打包依赖 | React 与 react-dom 19.3.1、ECharts 6.1.0、lucide-react 1.94.0、lossless-json 4.3.4 |
-| PC 或独立构建环境 | npm、Vite 7.3.8、TypeScript 5.9.3、@vitejs/plugin-react 5.2.0 及锁定的类型包。Vite 所需 Node 为 `^20.19.0` 或 `>=22.12.0`，推荐 22.22.0 |
-| 单独准备的测试工具 | pytest、httpx、Playwright、浏览器等未列入本工程正式依赖。验收工具不要装进正式源码目录 |
+| `backend/main.py` | `CONFIG` 读取（`RADARSENSE_CONFIG`/根 `config.yaml`）、`geometry(cfg)`、`create_app`、lifespan 排他锁/创建 Store/Camera/Radar/GimbalService/TrackingService 并启动/停止、所有 HTTP/WS 路由、静态 dist |
+| `backend/radar.py` | LD2450 符号位 decode、30B `parse`、`Parser.feed` 流式重同步、`Worker` 异常/状态、`Radar.acquire` 实际 pyserial 读、发布 latest/写 Store |
+| `backend/camera.py` | `Camera(Worker)`：OpenCV V4L2 请求格式/分辨率/缓冲、连续采集、`fresh/jpeg`（年龄<1s、编码锁、共享缓存） |
+| `backend/geometry.py` | `geometry(config)` 校验并返回有效几何模型；`project(target,pose)` 局部→全局；支持 `origin_mode: front_center`（MATLAB 基准）、可选宽度/`reference`；默认/旧 `center` 保持兼容 |
+| `backend/storage.py` | `Store`：sessions `metadata/frames/events`、恢复 recording→interrupted、开始/停止/事件/抓拍、`receive` 在锁外投影后锁内时间戳落盘、`latest` 由雷达各自发布；CSV export |
+| `backend/gimbal.py` | 纯协议/控制：CRC-16/CCITT-FALSE、帧编解码、PAN_SET/STOP/ACK、`FrameStreamParser`、`GimbalConfig`、`controller_step`（270°/限幅/180°/s/PWM理论）、`VirtualServo`、`CV…` 无关；不依赖 pyserial/FastAPI |
+| `backend/gimbal_service.py` | `GimbalService` 线程：自动检测/重连/目标租约/限速发 PAN_SET/ACK 校验重试/STOP；`SerialTransport`（pyserial+DTR/RTS+**物理掉线健康检查**）、`LoopbackTransport` |
+| `backend/serial_detect.py` | Linux 自动识别：`/dev/ttyUSB*`/`ttyACM*` + by-id/by-path、udevadm/sysfs、硬排除 radar ports、hints 加分、多数候选歧义不猜；只读不打开不写 |
+| `backend/tracking/models.py` | `Observation`（全局 x/y m、雷达原点、径向速度 m/s、slot/time）与 `TrackResult`（状态/位置/速度/方差/预测/details），纯数据 |
+| `backend/tracking/base.py` | `TrackerAlgorithm` Protocol（`algorithm_id/reset/update(obs,dt_s)/predict(lead_s)`）与错误类型 |
+| `backend/tracking/registry.py` | `AlgorithmRegistry`（normalize/register/create/names）、`default_registry()` 注册 B/D |
+| `backend/tracking/kalman.py` | `CVKalmanConfig`、`RadialSpeedConfig`、B `CVKalmanTracker`、D `RadialSpeedCVKalman`；只依赖 NumPy/dataclass，不 import 框架 |
+| `backend/tracking/service.py` | `TrackingService` 适配层：`TrackingServiceConfig`、`status/set_algorithm/reset`、线程轮询 radar.latest→全局 Observation→按 `rate_hz` 调算法、统计/错误、不碰串口/云台 |
+| `backend/tracking/__init__.py` | 导出数据模型/协议/注册表/算法/服务 |
+| `config.yaml` | 所有部署/几何/相机/云台/跟踪/存储参数（详见配置文件注释）；当前默认几何 MATLAB 推荐名义基准，gimbal enabled true/auto，tracking enabled true/algorithm B |
+| `start.sh`, `install.sh`, `requirements.txt` | 启动（venv python -B -m backend.main）、准备 venv/pip check、依赖固定 |
+| `tests/` | `test_geometry.py`、`test_gimbal.py`、`test_gimbal_pty.py`（PTY 真实 pyserial 虚拟 MCU+**物理路径消失掉线回归**）、`test_serial_detect.py`、`test_tracking.py` |
+| `frontend/src/` | `api.ts` 相对 `/api`+lossless-json 保 ns、`Monitor.tsx` useLive 每2s `/api/status` 并渲染底栏设备状态、`Radar.tsx` 几何扇区、`playback.ts` 短槽位轨迹、Analytics/App/style；没有跟踪/云台控制面板（只用 API/状态栏） |
+| `docs/` | `gimbal_serial.md` 云台/自动识别/接口；`tracking.md` B/D/注册替换；`DEPLOYMENT_AND_CALIBRATION.md` 雷达/相机/云台实物标定；根 `RADARSENSE_TRACKING_SCHEME_ANALYSIS.md` 方案对比评估 |
 
-**树莓派**按[部署步骤](./USER_GUIDE.md#首次安装与部署)完成安装。`RADARSENSE_VENV` 选择虚拟环境。`RADARSENSE_CONFIG` 选择完整配置，当前机制不会把局部覆盖项合并到默认文件。没有运行实例且确认设备空闲时再启动。
+## 3. 启动、配置与当前运行状态
 
-```bash
-cd "$HOME/RadarSense"
-export RADARSENSE_VENV="$HOME/.venvs/radarsense"
-bash install.sh
-cp -n config.yaml config.local.yaml
-export RADARSENSE_CONFIG="$PWD/config.local.yaml"
-nano "$RADARSENSE_CONFIG"
-```
+- `bash start.sh` → `$RADARSENSE_VENV` 默认 `$HOME/.venvs/radarsense` 的 python `-B -m backend.main`；入口读取 `RADARSENSE_CONFIG` 或根 `config.yaml`（完整配置，不做局部合并）。
+- `server.host: 0.0.0.0`、`port: 8100`。这修复了旧配置写死 `192.168.77.221` 在 DHCP 后 `could not bind` 的问题；有线 IP 当前 `192.168.137.191`。接口无认证，`0.0.0.0` 同时暴露到有线/无线接口，仅可信网络或防火墙/改回指定有线地址。
+- lifespan 对工程根目录 `os.open` + `fcntl.flock(LOCK_EX|LOCK_NB)`，同项目根不能双进程。随后创建 `Store(ROOT/cfg["storage"]["directory"], model)`、`Camera`、每个 `Radar`（A/B）、`GimbalService`（enabled 时启动）、`TrackingService`（enabled且 geometry 有效/runnable 时启动）。退出时 `stop_event.set`→依次 `join(12)`→若在记录 `store.stop`→关 fd。Gimbal 线程在退出/send STOP 后关闭；Tracking 线程无硬件/算法异常只写 status 不崩采集。
+- 实际配置摘要（完整见 `config.yaml`）：
+  - `geometry.enabled:true, layout:horizontal, reference:matlab-v4.2-recommended, origin_mode:front_center, radar_a_length_m:.044, radar_b_length_m:.044, radar_a_width_m/b_width_m:.015, gap_m:.389350298581, center_distance_m:.425, yaw_a_deg:31.25, yaw_b_deg:-31.25, offset_a_y_m/offset_b_y_m:.00625, offset_x=0.,`, `range_m=6, half_angle_deg=60`（range/FOV为名义显示，不用于检测硬切）。
+  - `gimbal.enabled:true, port:auto, baudrate:115200, loopback:false, detect_interval_s:2.0, port_hints:[], control_hz:10, ack_timeout_ms:120, ack_retries:1, target_timeout_ms:1000, servo_travel_deg:270, center_travel_deg:135, bearing_range_deg:[-135,135], direction:1, pwm_min_us:500, pwm_max_us:2500, max_rate_deg_s:180, initial_travel_deg:135, lookahead_s:.18, ttl_ms:350, release_dtr:true, release_rts:true, boot_delay_s:1.5`。
+  - `tracking.enabled:true, algorithm:B, rate_hz:10.0, poll_hz:50.0, max_frame_age_s:.5, lookahead_s:.18, process_accel_std_m_s2:.3, measurement_std_m:.055, gate_chi2:13.816, fusion_radius_m:.35, init_velocity_std_m_s:.9, init_focus_x_m:0, init_focus_y_m:3.0, max_missed_frames:10`; `radial_speed.enabled:true, measurement_std_m_s:.10, gate_chi2:9.0, min_range_m:.2, max_abs_m_s:10.0`（D用，占位未标定）。
+  - `server.host` 之外的旧 IP 只存在于历史/外部示例文档时不要照抄，以 `config.yaml` 为准。`radars[*].port`/`camera.device` 仍是示例路径，实物接入时按标定文档更新（当前无设备）。
+- 当前运行服务（若有）地址 `http://192.168.137.191:8100`，`GET /api/health` 可查 PID；**重新启动后才能加载新代码/配置**。服务残留旧进程（PID 会变）可在修好/提交后重启核对。
 
-```bash
-bash start.sh
-```
+## 4. 数据流、线程与锁
 
-**PC 联调**。让树莓派保持唯一一份采集服务。在开发副本内设置实际有线地址。Vite 默认代理目标是本机 127.0.0.1:8100，PC 与板端分离时必须覆盖。
+- 每雷达一个 daemon 线程，`Parser` 实例每次 `acquire` 重建；`serial.Serial(port,baud,timeout=.2,exclusive=True)`，线程读1..4096 bytes→解析→每帧 `frame.update(radar_id,frame_id)`→`Store.receive`。`Store.receive` 先在锁外 `project` 每个 target 补全局字段，再拿 `Store.lock` 写 `timestamp_ns=time.time_ns()`、`relative_time_ms=(monotonic_ns-origin)/1e6`、可写 JSONL 并 `meta.frames++`。返回后 `Radar.lock` 下更新 latest/info。
+- `Radar.status()`：`Worker.times` deque≤60、state/fps/age；age≥2s 且 state connected→error/stale；Worker 异常 `OSError→disconnected`，其他→error，清空 times，等待约1s 重试；`acquire` 超过2s无有效帧抛 ValueError；相机 `acquire` 失败每约1s重试，`Camera.jpeg` 编码锁+新鲜度<1s。
+- WebSocket `/ws/radar` 每连接独立 `seen`，循环每个雷达 latest 在新 frame_id 且 state=connected 时 `wait_for(send_json,2)`，每约15ms 收客户端断开；HTTP 使用原 FastAPI 线程池。前端 `useLive` 每2s拉 `/api/status` 与 `/api/recording/status`，WS 帧缓冲100/2.5s仅实时显示；replay 走分页历史。**不要把长计算/串口等待放进采集/Store锁/WS循环**。
+- 云台 `GimbalService` 独立线程（10Hz）：维护 `_transport`、`_parser`、`_ctrl`、目标 bearing 租约、统计。每轮先 `SerialTransport.check_health()`（Linux：配置路径存在、fd fstat有效、保存的 `(st_dev,st_ino,st_rdev)` 与当前节点一致、`in_waiting` ioctl 不抛异常）；失败→`_drop_transport` 置 `state=disconnected`、`last_disconnect_reason`、关旧 fd、下轮立即重连/检测。ACK 读/写异常也在 `_exchange` 捕获→同样掉线；不再只在下次写才发现。空闲不再显示在线。成功打开后 DTR/RTS 释放+1.5s boot delay 清缓冲。AIM 租约有效→`controller_step`→`build_pan_frame`→`_exchange`（每尝试 `_record_command`，ACK 校验 seq/type/status/applied angle，timeout 按 `ack_retries` 重试；无有效 ACK/协议错→state error；成功→connected 清 error）。租约过期不发 PAN_SET（MCU TTL看门狗）；STOP 清目标/重置目标，MCU ACK acked_type=2 后保持连接但输出禁用，下一 enable PAN_SET 恢复。
+- `TrackingService` 独立线程：默认 `poll_hz50` 轮询每雷达 `status()`（必须 connected）与 `latest`（时间戳当前且 age≤max_frame_age_s，`(frame_id,timestamp_ns)` 去重）；把 target 全局 `global_x_m/global_y_m`→Observation(m)，`speed_m_s`→`radial_speed_m_s`，雷达原点取 geometry radars[id].x_m/y_m（前端面基准）。每 `1/rate_hz` s 调用一次当前算法 `update(pending,dt_actual)`；空/无新目标传空列表使 coasting/lost 生效；算法异常 `state=error,last_error` 不杀线程。`set_algorithm/reset` 清 pending/航迹（不重置已见帧去重）；`available_algorithms` 来自 registry。
+- 原 P5-A `Store`/前端/CSV 字段保持兼容；新跟踪/云台只追加新 API/status字段，未改变 `/api/radar/latest` frame schema、`/api/sessions/*` 记录结构或 CSV 列。
 
-```bash
-cd "$HOME/RadarSense/frontend"
-node -v
-npm -v
-npm ci
-export RADARSENSE_BACKEND=http://192.168.77.221:8100
-npm run dev
-```
+## 5. 协议与坐标要点
 
-打开终端显示的本机地址，默认端口 5174。`/api` 代理设置 changeOrigin、timeout 0，`/ws` 使用 WS 升级和 Origin 重写。用开发者工具核对接口、升级握手及视频流。不要把代理暴露给不可信网络。不要同时启动另一个真实采集后端。
+### 5.1 LD2450 接收（未改）
+256000 8N1、30B `AA FF 03 00` + 3×8B槽 + `55 CC`、10Hz、无 CRC；每槽 X/Y/speed/resolution 为小端 u16，其中 X/Y/speed 是**符号位非补码**：`decode(v)=(v&0x7fff) if v&0x8000 else -(v&0x7fff)`；X右正/Y前正 mm、速度cm/s正远离；全零槽为空，空帧有效。`Parser.feed` 支持任意分片/粘包/垃圾前缀保留3B/坏帧尾逐字节重同步；`skipped_bytes` 累计。详见原协议与源码注释/README。速度仅径向，不等于全局 VX/VY。
 
-### 生产构建与交付
+### 5.2 几何（MATLAB v4.2 推荐基准）
+- 全局 X 向右/Y向前，角度 `atan2(X,Y)`，局部 x右/y前；yaw=0朝+Y，正 yaw 向右（顺时针）。旋转矩阵 `R=[[cos,sin],[-sin,cos]]`；旧 `project`: `X=x cosθ+y sinθ+tx; Y=-x sinθ+y cosθ+ty`。
+- `origin_mode:"center"`（legacy/default）：配置中心 = 探测原点，`tx=s_i*d/2+offset_x, ty=offset_y`，`d=center_distance_m` 若给出否则`(L_A+L_B)/2+gap`。
+- 当前 `origin_mode:"front_center"`：配置 x/y 为封装几何中心，探测原点 `O=C+R*[0;L/2]=[cx+(L/2)sinθ, cy+(L/2)cosθ]`；`geometry()` 返回的 `radars.A.x_m/y_m` 即前端面原点供 project/前端画扇区，并额外返回 `center_x_m/center_y_m/package_length_m`；`radar_*_width_m` 校验/记录但不参与二维投影；`reference` 字符串原样返回。当前配置 `d=.425`，A/B中心 `(-.2125,.00625)/(+.2125,.00625)`，L=.044,yaw±31.25° → 前端原点约 `(-.2010869883,.0250580612)/(+.2010869883,.0250580612) m`，与 MATLAB `recommended_layout.m` 数值一致。实物未验证；改几何/尺寸/原点约定应更新 `reference`/记录；旧实验使用其 `meta.geometry`，不重算。
 
-在独立源码副本的 frontend 目录运行。`npm run build` 自带 `npm run check`，单独执行 check 便于提前定位类型错误。
+### 5.3 云台 v1（MATLAB v4.2 兼容）
+独立第二串口 **115200 8N1**（与雷达256000分开）。帧 `A5 5A | VER=01 | TYPE | SEQ u16LE | LEN u16LE | PAYLOAD | CRC16 u16LE`，总长10+LEN；CRC-16/CCITT-FALSE poly1021 initFFFF 无反射无xor 覆盖 VER..PAYLOAD（不含SOF/CRC自身）；`0x01 PAN_SET LEN6: angle_cdeg u16LE 0..27000(0.01°) | flags bit0 enable | ttl_ms u16LE | reserved0`；`0x02 STOP LEN0`；`0x81 ACK LEN4: acked_type|status(0ok,1CRC,2类型长,3越界,4未就绪)|applied_angle_cdeg u16LE`。固定向量：PAN seq1 180.00° enable TTL350 = `A5 5A 01 01 01 00 06 00 50 46 01 5E 01 00 78 1C`；ACK=`...96 CB`；STOP seq2=`A5 5A 01 02 02 00 00 00 5B E2`；CRC("123456789")=0x29B1。`controller_step` 默认行程135中位、±135方位限幅、direction+1（行程增→右）、180°/s、PWM理论500..2500us round-half-away、启动中位、lookahead.18s、TTL350ms；`pwm_us`只状态/模型，**不直接驱动 PWM，MCU固件责任**。Python ACK 比 MATLAB SerialTransport 更严格：解析 CRC/seq/type/status/applied angle，超时重发，错误不半更新。`VirtualServo` 仅协议/行程不模拟真实 PWM/TTL。详细段落见 `docs/gimbal_serial.md`。
 
-```bash
-npm ci
-npm run check
-npm run build
-test -s dist/index.html
-find dist -type f -empty
-(cd dist && find . -type f -exec sha256sum {} +) > ../dist.sha256
-```
+## 6. HTTP/WS 路由（当前 `backend/main.py`）
 
-将同版源码、完整 dist 与校验清单带到树莓派独立候选目录，保留旧版可恢复副本。目标机在候选工程根目录执行以下检查。清单来自上一步，作为交付校验附件保存。
-
-```bash
-(cd frontend/dist && sha256sum -c ../../dist.sha256)
-find frontend/dist -type f -empty
-sync -f frontend/dist
-```
-
-确认无空文件，HTML 引用和按需加载的分析页模块均存在。仅在实验已保存、进程归属确认后，通过正常停服流程切换同版文件。保留本机配置与数据目录。启动后逐项验证 `/`、`/analytics`、`/api/status` 和 `/docs`。发现资源损坏时回退到校验过的整套版本，避免混用跨版本文件。正式运行不需要 Vite、npm 或图形桌面。
-
-## LD2450 通信协议
-
-`Radar.acquire` 以配置的 256000 波特打开串口，使用 pyserial 的 8 数据位、无校验、1 停止位默认值，读超时 0.2 秒，独占请求开启。每次读 1 到 4096 字节。程序不发送雷达配置命令。
-
-**帧布局**按零起始字节编号，以下区间包含首尾。
-
-| 绝对偏移 | 长度 | 内容 |
-|---|---:|---|
-| 0–3 | 4 | 固定头 `AA FF 03 00` |
-| 4–11 | 8 | 槽位 1 |
-| 12–19 | 8 | 槽位 2 |
-| 20–27 | 8 | 槽位 3 |
-| 28–29 | 2 | 固定尾 `55 CC` |
-
-`struct.iter_unpack("<4H", raw[4:28])` 每次取四个小端无符号 16 位值。槽位 $k$ 的起址为 $4+8(k-1)$。
-
-| 槽内偏移 | 字段 | 解码 |
+| 方法 | 路径 | 说明 |
 |---|---|---|
-| 0–1 | X，mm | 特殊符号位 |
-| 2–3 | Y，mm | 特殊符号位 |
-| 4–5 | 径向速度，cm/s | 特殊符号位 |
-| 6–7 | 距离分辨率，mm | 无符号，不走 decode |
+| GET | `/api/health` | `{ok,pid}` 仅存活 |
+| GET | `/api/status` | `devices`(radars/camera/gimbal/alarm)+`recording`+`geometry`+`tracking` 全量摘要 |
+| GET | `/api/devices`, `/api/radar/status`, `/api/camera/status` | 各设备状态；gimbal来自GimbalService（不是固定disabled）；alarm仍固定 disabled（未实现） |
+| GET | `/api/geometry` | 当前生效几何模型（origin_mode/reference/radars pose含前端原点+center_x/y等） |
+| GET | `/api/radar/latest`, `/api/radar/{A\|B}/latest` | 最新帧 map/单帧；未知雷达404 |
+| WS | `/ws/radar` | 同源/明确origins；每条文本为单雷达Frame；不推送tracking/云台 |
+| GET | `/api/camera/stream`, POST `/api/camera/capture` | MJPEG; 离线/过期503；抓拍返回Photo |
+| GET | `/api/captures`, `/api/captures/{id}` | 抓拍列表/JPEG |
+| GET/POST | `/api/recording/status`, `/api/recording/start`, `/api/recording/stop` | 单记录状态；重复409；停止检查error |
+| GET | `/api/sessions`, `/api/sessions/{id}`, `/api/sessions/{id}/frames?page=&page_size=`, `/api/sessions/{id}/export` | 列表/详情/分页1..1000默认100/CSV；完整原 API 语义未变 |
+| GET | `/api/gimbal/status` | 包括 state/port/error/mode/detection/error/travel_deg/command_count/target_age_s/ttl_ms/stop_pending/frames_sent/acks_ok/ack_timeouts/protocol_errors/last_seq/last_command/last_ack/last_frame/serial_open_trace/handshake_warning/last_disconnect_reason |
+| GET | `/api/gimbal/ports` | 自动识别结果 details/status(selected/none/ambiguous)/selected/selected_device/confidence/eligible/excluded/reason/vid/pid/driver/hints；不打开不写口 |
+| POST | `/api/gimbal/aim` | JSON `{bearing_deg,hold_ms?}`；禁用409、缺/非法参数422、无可用端口503；成功登记租约返回status |
+| POST | `/api/gimbal/stop` | 清目标、请求STOP、wait_stop≤2s返回status |
+| GET | `/api/tracking/status`, POST `/api/tracking/algorithm`, POST `/api/tracking/reset` | 详见§7；algorithm body `{"algorithm":"B"|"D"|已注册名}`，未知422；reset清航迹/计数，resume后 waiting；disabled几何不可用时 unavailable/disabled |
+| GET | `/`, `/analytics`, `/assets/*`, `/docs`, `/openapi.json` | dist静态/OpenAPI；未有 dist 时前两者不注册 |
 
-四个原始字全零才跳过该槽。空帧有效，返回空数组。前三项按最高位置 1 为正，低 15 位为幅值。最高位为 0 时取负。该规则和有符号补码的正负判断不同。
+错误约定沿用：HTTPException detail字符串，422 FastAPI校验或 tracker错误，OSError handler 507（ENOSPC）否则500。POST `/api/gimbal/aim` 无port时清目标并503。新接口没有鉴权，遵守可信网络约束。
 
-```python
-def decode(v):
-    return (v & 0x7fff) if v & 0x8000 else -(v & 0x7fff)
-```
+## 7. 跟踪模块与扩展方式（解耦重点）
 
-```text
-AA FF 03 00 0E 03 B1 86 10 00 40 01
-00 00 00 00 00 00 00 00
-00 00 00 00 00 00 00 00
-55 CC
-```
+- 数据契约在 `backend/tracking/models.py`：`Observation(radar_id,x_m,y_m,origin_x_m,origin_y_m,radial_speed_m_s,slot,timestamp_ns)` 已全局/SI；`TrackResult(algorithm,status,initialized,updated,reinitialized,x_m,y_m,vx_m_s,vy_m_s,speed_m_s,position_std_m,velocity_std_m_s,missed_frames,used_measurements,used_radars,predicted_x_m,predicted_y_m,details)`。`details.engine`：B="B"；D成功速度更新="D"；任何回退="B_fallback"，并带 `fallback_reason/speed_channel_enabled/speed_measurements_used/speed_measurements_rejected`。
+- `TrackerAlgorithm` Protocol（`base.py`）：`algorithm_id:str`；`reset()`；`update(observations:Sequence[Observation],dt_s:float)->TrackResult`；`predict(lead_s:float)->tuple[float,float]|None`。算法不得 import 框架/服务/串口；只接受已全局化的 Observation 和实际 dt（秒），返回 SI。`kalman.py`只 import numpy/dataclass/base/models/error。
+- B `CVKalmanTracker`：MATLAB `track.updateTracker` 的 SI 移植（mm→m、mm/s→m/s）：状态[4] m/m/s；`process_accel_std_m_s2=.3`=300mm/s²; `measurement_std_m=.055`=55mm; R=σm²I; `gate_chi2=13.816`; `fusion_radius_m=.35`; `init_velocity_std_m_s=.9`=900mm/s; `init_focus=(0,3.0)m`; `max_missed_frames=10`; lookahead.18s。未初始化选焦点最近观测并聚类≤radius等权平均得初值，v=0；预测F/Q（dt实际），S HP H'+R，d²卡方门限，最小d²主观测+radius内accepted观测融合均值/R_eff=R/m/Joseph；无有效观测 coasting(仅预测missed++)，>max missed撤销lost x/P0，下一有效重捕。`predict=x+v*lead`。结果 `position_std=sqrt(trace(P_xy))`、`velocity_std=sqrt(trace(P_v))`。与 MATLAB 参考序列 x/y/vx/vy/P关键元素逐值一致（测试）。
+- D `RadialSpeedCVKalman`继承B，仅重写 `_assist/_no_update_details/_apply_radial_speed`：每步先做与B完全相同的位置后验；对cluster每个雷达最多一个有效速度，EKF标量：`e=(p−o)/d`，`h=e·v`，`H_pos=(v−h e)/d`，`H_vel=e`，`S=H P Hᵀ+σv²`，NIS=(z−h)²/S ≤ gate（默认9）。接受→K=PHᵀ/S，x+=K innovation，Joseph标量协方差并cholesky检查正定；拒绝原因 `speed_missing/speed_invalid/speed_out_of_range/target_too_close/invalid_innovation_covariance/speed_gate_exceeded:<nis>/numeric_failure/covariance_not_positive_definite/duplicate_radar_speed`。若本步 used=0→恢复位置更新后的base_x/P（即B后验）并engine B_fallback；部分成功→engine D并记录rejected；`radial_speed.enabled:false`→每步speed_channel_disabled且与B逐位一致（测试 atol=0）。coasting/lost 走B逻辑并engine B_fallback reason无观测/位置门限。
+- 注册/替换：`AlgorithmRegistry.register(name,factory,replace=False)`，`create(name,cfg)` normalize uppercase，factory结果 `isinstance(result,TrackerAlgorithm)` 检查；`default_registry()` 内置B/D。自定义算法示例（测试中ECHO）只需实现protocol，然后自定义registry注入`TrackingService(raw_cfg,model,radars,registry=registry)`或修改`default_registry()`加注册；`POST /api/tracking/algorithm {"algorithm":"ECHO"}`运行时切换（重置）。切换未知算法→TrackerAlgorithmError→API422（registry需用TrackerAlgorithmError而非裸ValueError）。`set_algorithm`清pending/last_result/steps → state waiting；不写回配置。
+- `TrackingService` 参数见config/README；`status`含 state/enabled/runnable/algorithm/available_algorithms/rate_hz/poll_hz/lookahead_s/max_frame_age_s/radial_speed_enabled/steps/observations/frames_seen/fallback_steps/last_error/last_update_age_s/effective_engine/latest/parameters。`parameters`取 `algorithm.cfg.to_dict()`（内置算法）。无 geometry→unavailable、disabled→disabled、无观测每tick调用update([])（state running/latest lost）。`run`用RLock保护 `_collect/_step/set_algorithm/status`；`_collect`只在radar.status connected/fresh/new时读取。速度/位置字段来自 `Store.receive` 投影后的 `global_x_m/global_y_m` 和原始 `speed_m_s`；radar原点来自 geometry `radars[id].x_m/y_m`（前端面）。无硬件/真实雷达未验证，参数需标定；当前仅单主目标，无多目标关联、无航迹历史持久化，无自动云台桥接。
+- 新算法开发步骤：复制 `backend/tracking/base.py` protocol → 在独立模块实现纯类（np可选）→ 单元测试（可直接构造Observation/TrackResult，用假dt）→ `registry.register("NAME",factory)` → service切换验证 → 接入真实数据/标定。**不要直接修改 `kalman.py` 或 `TrackingService` 来塞实验逻辑**；不同算法/实验参数放 config 或独立注册表工厂。
 
-| 字节 | 小端字 | 推导 |
-|---|---|---|
-| `0E 03` | `0x030E` | 最高位 0，幅值 $3\times256+14=782$，X = −782 mm |
-| `B1 86` | `0x86B1` | 最高位 1，去掉该位为 `0x06B1`，$6\times256+177=1713$，Y = +1713 mm |
-| `10 00` | `0x0010` | 幅值 16，最高位 0，速度 −16 cm/s，即 −0.16 m/s |
-| `40 01` | `0x0140` | $256+64=320$ mm |
-
-若直接按 int16 读取，X 会成 +782，Y 会成负数。此帧仅槽 1 有效。局部距离为 $\sqrt{x_{mm}^2+y_{mm}^2}/1000$，角度为 $\operatorname{atan2}(x_{mm},y_{mm})$ 转度，约 1.883 m、−24.54°。
-
-`Parser.feed` 将输入接到缓冲区并查找头。未找到时保留至多 3 个可能构成下次帧头的末尾字节。头前垃圾计入 skipped，剩余不足 30 字节就等待。尾不符时只前移 1 字节重新搜索。匹配时消费 30 字节并继续处理粘包。当前仅检查头尾，没有额外校验和。`raw_frame` 保存大写十六进制、字节间空格。
-
-## 双雷达统一坐标系
-
-### 从局部量到系统量
-
-采用水平二维模型。局部坐标以各传感器的测量原点为零，右为 $+x$、前为 $+y$。全局原点取两个名义中心的中点，正前为 $+Y$，右为 $+X$。配置给出板长 $L_A,L_B$ 与边缘净间距 $g$。实测中心距非空时直接采用实测值，否则按平行安装的近似式计算。
-
-$$
-d=\frac{L_A}{2}+g+\frac{L_B}{2},\qquad
-\mathbf t_i=\begin{bmatrix}s_i d/2+\delta_{ix}\\\delta_{iy}\end{bmatrix},
-\quad s_A=-1,\quad s_B=+1
-$$
-
-修正沿系统轴施加，不随板旋转。令 $\theta_i=\mathrm{yaw}_i\pi/180$，向右偏为正。`geometry` 计算安装位姿，`project` 计算 $P_i=R_i p_i+\mathbf t_i$。先旋转后平移，等价的齐次矩阵写法如下。
-
-$$
-\begin{bmatrix}X\\Y\\1\end{bmatrix}=
-\underbrace{\begin{bmatrix}1&0&t_{ix}\\0&1&t_{iy}\\0&0&1\end{bmatrix}}_{T_i}
-\underbrace{\begin{bmatrix}\cos\theta_i&\sin\theta_i&0\\-\sin\theta_i&\cos\theta_i&0\\0&0&1\end{bmatrix}}_{R_i^{(h)}}
-\begin{bmatrix}x\\y\\1\end{bmatrix}
-$$
-
-$$
-X=x\cos\theta_i+y\sin\theta_i+t_{ix},\quad
-Y=-x\sin\theta_i+y\cos\theta_i+t_{iy}
-$$
-
-$$
-D=\operatorname{hypot}(X,Y),\qquad
-\phi=\frac{180}{\pi}\operatorname{atan2}(X,Y)
-$$
-
-`atan2` 的第一个参数为 X。仅当 $D>10^{-12}$ m 时输出全局角度，否则 `global_angle_deg` 为 `null`。局部角度仍按协议解析器处理。速度始终是传感器径向分量。可用局部正前方单位向量检验符号，偏角 +90° 时该向量指向全局正 X。
-
-**理论校验**。在零偏角、零修正、$d=0.09$ m 时，A 原点 $(-0.045,0)$ 加局部 $(0.045,2)$，B 原点 $(0.045,0)$ 加局部 $(-0.045,2)$，都得到 $(0,2)$ m、距离 2 m、角度 0°。这与本机当前 ±31° 的配置是两组条件。
-
-### 几何与历史边界
-
-每路从修正后的原点沿偏角左右各 60° 画 6 m 扇区。`Unified` 在同一画布保留两条边界，用 SVG 裁剪得到交集。`Store.start` 记录实际生效模型，`Store.receive` 保存投影字段。回放依据 `meta.geometry` 和记录中的全局值。历史缺失时不替原始文件补算，保留局部显示。快照存储有效位姿，不等于保存整份 YAML。
-
-| 概念 | 解决的问题 | 当前范围 |
-|---|---|---|
-| 坐标统一 | 在同一参考系表达各路测量 | 已实现旋转和平移 |
-| 空间标定 | 实测估计偏移、偏角和误差 | 支持人工填参，未自动标定 |
-| 目标关联 | 确定两路点是否来自同一物体 | 未实现 |
-| 多目标跟踪 | 跨帧维护目标身份 | 只有短时槽位轨迹 |
-| 数据融合 | 将匹配观测合成估计值 | 未实现，不能推导人数 |
-
-## 后端数据采集及运行机制
-
-1. **启动**。`start.sh` 使用 `-B -m backend.main`。模块读配置，`create_app` 先验证几何。`lifespan` 对工程根目录文件描述符申请非阻塞排他锁，构造 Store、Camera 和各 Radar。重复雷达 ID 会报错。已启用端口解析到同一实际路径时，后者标记 error 并跳过。禁用项不启动。单 worker 且不热重载，另一份工程目录不能依赖同一目录锁防重。
-2. **接收顺序**。每台雷达一条守护线程和一个解析器。完成解析后调用 `Store.receive`。投影在记录锁外执行，之后在共享 RLock 中设置 Unix 时间、进程相对时间并按需写文件。返回后才在设备锁内发布 latest，更新帧计数。两路并非同时采样，时间戳为软件接收处理时间。
-3. **状态与恢复**。`Worker.received` 维护最近最多 60 个单调时钟样本，状态用样本间隔估算 fps。未收帧时 age_s 可为空。状态年龄达到 2 秒时已连接状态对外报告 error/stale。雷达超过 2 秒无有效帧抛错，串口上下文释放。Worker 捕获异常，OSError 对应 disconnected，其他异常对应 error，清空时间窗口，等待约 1 秒再尝试。最新帧引用可能保留，不要仅检查它是否非空。
-4. **推送**。每个 WS 连接单独保存已发送的各路 frame_id，循环仅发送在线且更新的快照，单次发送等待上限 2 秒，接收断开消息的等待窗口约 15 ms。客户端可能跳帧。没有按客户端积压的采集队列，完整分析使用记录文件。
-5. **相机**。V4L2 独立线程按配置请求格式并持续替换最新图像，读失败后在 finally 释放句柄、清空图像。`Camera.jpeg` 用编码锁串行化，设备锁只保护读取与缓存更新。相同时间戳复用 JPEG，调用者传上一次时间戳可跳过重复。采集年龄必须小于 1 秒，编码后再检查。流通过 `asyncio.to_thread` 取 JPEG，无新帧时等待约 15 ms。状态在线和可抓拍的新鲜度阈值不同。
-6. **退出**。Uvicorn 单 worker，优雅退出等待参数 3 秒。lifespan 对各启动线程设置 stop_event，依次用 `asyncio.to_thread(w.join, 12)` 有限等待，再停止活动实验并关目录文件描述符。超时不代表硬件已完成释放，重启前要核实旧进程已退出。
-
-采集路径里已有同步文件写入。不要在设备锁、Store 锁或采集回调里追加网络、舵机等待或长计算。需要完整历史时走既有存储路径。低延迟控制另取只读快照，用有界队列或覆盖式最新值，超时丢弃。
-
-## 完整接口文档
-
-部署基址以 `server.host` 和 `server.port` 为准。下表列出 OpenAPI 的 19 个业务 HTTP 路由，以及单独注册的 WebSocket。成功 HTTP 默认 200。参数为“无”时不用查询串或请求体。3 个 POST 均无请求体，实际调用会改变设备侧文件或记录状态。
-
-类型记号见[核心数据结构](#核心数据结构)。`T?` 表示允许 null，`T[]` 为数组，`map` 为按雷达 ID 索引的对象。JSON 例号对应下方同编号示例。相同数据结构共用示例。媒体及文件响应直接列出原始格式。
-
-| 方法 | URL | 请求参数 | 成功响应及示例 | 常见错误 | 用途 |
-|---|---|---|---|---|---|
-| GET | `/api/health` | 无 | ok 布尔、pid 整数，例 1 | 进程不可达时无 HTTP 响应 | 存活及进程核对 |
-| GET | `/api/status` | 无 | 例 2 的全部字段，包含设备、记录和几何 | 500 | 首屏与状态轮询 |
-| GET | `/api/devices` | 无 | 例 2 中的 radars、camera、gimbal、alarm | 500 | 排查硬件 |
-| GET | `/api/geometry` | 无 | Geometry，例 2 的 geometry 对象 | 405 不允许写入 | 确认生效位姿 |
-| GET | `/api/radar/status` | 无 | map 到 Device，例 2 的 radars 对象 | 设备错误通常仍为 200 | 查看帧率及跳过字节 |
-| GET | `/api/radar/latest` | 无 | map 到 Frame?，例 3 | 未收到为 null | 快照检查 |
-| GET | `/api/radar/{radar_id}/latest` | 路径字符串 A 或 B，区分大小写 | Frame?，例 3 的 A 对象或 null | 404 未知 ID | 读取单路快照 |
-| GET | `/api/camera/status` | 无 | Device，例 2 的 camera 对象 | 未连接通常仍为 200 | 查分辨率及 fps |
-| GET | `/api/camera/stream` | 无 | multipart 连续 JPEG，例 8 | 503 建连时相机不可用 | 浏览器预览 |
-| POST | `/api/camera/capture` | 无 | Photo，例 4 的单个对象 | 503 离线或过期、500、507 | 写入一张 JPEG |
-| GET | `/api/captures` | 无，不支持按会话传参 | Photo[]，例 4，按时间降序 | 500 读取失败 | 在客户端按 session_id 筛选 |
-| GET | `/api/captures/{id}` | 路径字符串 capture_id | image/jpeg 二进制，例 8 | 404 不存在或格式不对 | 照片复核 |
-| POST | `/api/recording/start` | 无 | Session，例 5a | 409 已在记录、500、507 | 创建实验 |
-| POST | `/api/recording/stop` | 无 | Session，例 5b，检查 state 和 error | 409 未记录、500、507 | 收尾及检查保存结果 |
-| GET | `/api/recording/status` | 无 | 例 2 的 recording 对象或例 6 | 500 | 刷新恢复记录提示 |
-| GET | `/api/sessions` | 无 | Session[]，例 5c，按 start_ns 降序 | 500 元数据异常 | 实验选择器 |
-| GET | `/api/sessions/{id}` | 路径字符串 session_id | Session，例 5a 或 5b | 404、500 | 当前实验从内存读，其他从元数据读 |
-| GET | `/api/sessions/{id}/frames` | 路径 session_id，查询 page、page_size | page、page_size 整数，items 为 Frame[]，has_more 布尔，例 7 | 404、422 参数越界、500 | 历史回放 |
-| GET | `/api/sessions/{id}/export` | 路径字符串 session_id | text/csv 流，例 8 | 404，传输中断需核对行数 | 下载可读取的全部完整帧 |
-| WS | `/ws/radar` | 直接连接，无订阅参数 | 每条文本为一个 Frame，例 3 的 A 对象 | 来源不允许会在接受前拒绝，连接中断需重连 | 实时推送 |
-
-**分页与 ID**。page 从 1 开始，默认 1。page_size 默认 100，允许 1–1000，均为整数。超出末尾正常返回空 items 和 false。程序生成的 ID 是不带横线的 32 字符十六进制 UUID，文件查找校验长度 32 和字母数字。没有雷达历史写入、标定修改、删除照片或判定结果接口。
-
-**异常约定**。常见错误体为 `{"detail":"unknown radar"}`、`{"detail":"already recording"}` 或 `{"detail":"camera unavailable or stale"}`。422 通常返回 detail 数组。OSError 的 errno 28 转为 507，其余 OSError 为 500。未捕获异常可能不是 JSON。停止记录遇到部分文件错误仍可能以 200 返回 `state: error`，务必检查。跨域默认关闭，只有配置了明确来源才启用 CORS。WS 检查 Origin，同一 HTTP Host、无 Origin 或明确允许的来源可连接。拒绝分支使用关闭码 1008，握手时客户端可能看到 HTTP 拒绝。
-
-**页面和工具路由**。存在 `frontend/dist/index.html` 时，GET `/`、GET `/analytics` 返回同一 HTML，GET `/assets/{path}` 返回对应静态文件。缺少资源可能 404。FastAPI 提供 GET `/openapi.json`（JSON）、`/docs`、`/redoc`、`/docs/oauth2-redirect`（HTML）。它们不在上述业务表内。自动文档页面的依赖与已打包业务前端不同，断网时可直接读取 OpenAPI。返回字典和流并未全部声明响应模型，OpenAPI 中的空 schema 不能用来推断返回字段。
-
-### 响应示例
-
-以下是按源码整理的示意数据，使用示例 ID 和时间，不代表实际实验。例 2 可按表中指示直接取对应子对象作为独立接口的响应。各例表示不同请求时刻。
-
-**例 1，进程健康**
-
-```json
-{"ok":true,"pid":1234}
-```
-
-**例 2，设备、记录和几何总览**
-
-```json
-{
-  "radars": {
-    "A": {"state":"connected","frames":30,"error":null,"timestamp_ns":1700000000100000000,"failures":0,"radar_id":"A","bytes_received":900,"skipped_bytes":0,"fps":11.2,"age_s":0.02},
-    "B": {"state":"connected","frames":29,"error":null,"timestamp_ns":1700000000090000000,"failures":0,"radar_id":"B","bytes_received":870,"skipped_bytes":0,"fps":11.1,"age_s":0.03}
-  },
-  "camera": {"state":"connected","frames":50,"error":null,"timestamp_ns":1700000000100000000,"failures":0,"resolution":[1280,720],"fps":20,"age_s":0.02},
-  "gimbal": {"state":"disabled"},
-  "alarm": {"state":"disabled"},
-  "recording": {"recording":false,"session_id":null,"frames":0,"error":null},
-  "geometry": {
-    "enabled":true,"layout":"horizontal","gap_m":0.4,
-    "radar_a_length_m":0.05,"radar_b_length_m":0.05,
-    "center_distance_m":0.45,"source":"computed",
-    "radars":{"A":{"x_m":-0.225,"y_m":0,"yaw_deg":-31},"B":{"x_m":0.225,"y_m":0,"yaw_deg":31}},
-    "range_m":6,"half_angle_deg":60
-  }
-}
-```
-
-**例 3，双路最新帧**。此例采用平行、中心距 90 mm、无修正的理论条件。单路接口及 WS 直接返回 A 的值，不再包 A 键。B 暂未收到帧。
-
-```json
-{
-  "A": {
-    "radar_id":"A","frame_id":8,"timestamp_ns":1700000000100000001,
-    "relative_time_ms":720.25,"target_count":1,
-    "raw_frame":"AA FF 03 00 2D 80 D0 87 00 00 40 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55 CC",
-    "targets":[{
-      "slot":1,"valid":true,"x_mm":45,"y_mm":2000,"x_m":0.045,"y_m":2,
-      "speed_cm_s":0,"speed_m_s":0,"resolution_mm":320,
-      "distance_m":2.0005061859439475,"angle_deg":1.2889375601868953,
-      "global_x_m":0,"global_y_m":2,"global_distance_m":2,"global_angle_deg":0
-    }]
-  },
-  "B":null
-}
-```
-
-**例 4，抓拍列表**。抓拍 POST 只返回数组内的一个对象。未记录时 session_id 为 null。
-
-```json
-[{
-  "capture_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "session_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "timestamp":1700000000050000001,
-  "filename":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jpg",
-  "resolution":[1280,720],"trigger_type":"manual"
-}]
-```
-
-**例 5a，开始记录**。为便于展示，例 5 使用几何关闭时的最简快照。启用时替换为例 2 的 geometry 对象。
-
-```json
-{"session_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"recording","geometry":{"enabled":false},"start_ns":1700000000000000000,"frames":0}
-```
-
-**例 5b，停止记录或已结束的详情**
-
-```json
-{"session_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"finished","geometry":{"enabled":false},"start_ns":1700000000000000000,"end_ns":1700000000200000000,"frames":1,"error":null}
-```
-
-**例 5c，实验列表**
-
-```json
-[{"session_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"finished","geometry":{"enabled":false},"start_ns":1700000000000000000,"end_ns":1700000000200000000,"frames":1,"error":null}]
-```
-
-**例 6，记录中**
-
-```json
-{"recording":true,"session_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","frames":1,"error":null}
-```
-
-**例 7，历史帧分页**。一个空目标帧仍计入实验帧数。
-
-```json
-{"page":1,"page_size":500,"has_more":false,"items":[
-  {"radar_id":"B","frame_id":11,"timestamp_ns":1700000000100000000,"relative_time_ms":921.5,"target_count":0,"targets":[],"raw_frame":"AA FF 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55 CC"}
-]}
-```
-
-**例 8，非 JSON 响应**。图片直接返回 JPEG 字节。MJPEG 响应头为 `multipart/x-mixed-replace; boundary=frame`，每一部分以 CRLF 分行。CSV 通过 Content-Disposition 提供文件名，下面列出分块形态及 CSV 首行。
-
-```text
---frame
-Content-Type: image/jpeg
-
-<JPEG 字节>
-```
-
-```csv
-radar_id,frame_id,timestamp_ns,relative_time_ms,raw_frame,target_count,targets
-```
-
-### 调用示例
-
-在能到达树莓派的终端执行。将示例地址换成实际监听地址。
+## 8. 测试、验证与开发流程
 
 ```bash
-BASE=http://192.168.77.221:8100
-curl -fsS "$BASE/api/status"
-curl -fsS "$BASE/api/geometry"
-curl -fsS "$BASE/api/radar/A/latest"
-curl -fsS "$BASE/api/sessions"
-read -r -p '输入已有实验 ID：' SID
-curl -fsS "$BASE/api/sessions/$SID/frames?page=1&page_size=10"
-curl -fS "$BASE/api/sessions/$SID/export" -o "frames-$SID.csv"
+cd /home/wook/RadarSense
+~/.venvs/radarsense/bin/python -m unittest discover -s tests -v   # 35 tests current
+(cd frontend && npm run check)                                  # tsc noEmit
+(cd frontend && npm run build)                                  # 产 dist，被 gitignore
+# 可选：在隔离临时配置下 loopback/PTY 验证云台，再恢复正式 config
 ```
 
-Python 读取单次快照并接收两条推送。使用已装有 websockets 的项目虚拟环境运行，Python 整数保留纳秒精度。
+- `tests/test_geometry.py`：MATLAB推荐中心/前端原点数值、project样例、legacy center兼容、非法origin_mode。
+- `tests/test_gimbal.py`：CRC标准向量、PAN/ACK/STOP固定字节、严格长度/CRC/reserved拒绝、FrameStreamParser分片+垃圾+重同步、controller MATLAB数值、VirtualServo、Loopback服务 aim→限速→ACK→STOP→再使能、配置校验。
+- `tests/test_gimbal_pty.py`：真实 pyserial+PTY 虚拟MCU往返；**`GimbalHotUnplugTests` 模拟物理路径消失（by-id链接被移除）时，空闲且未发任何指令也必须从connected变disconnected，port清空，记录last_disconnect_reason**（本次bug回归）。`serial_detect`排序/排除/歧义/hint单测。
+- `tests/test_tracking.py`：B与MATLAB用同一组观测的x/vx/P关键数值回归；init focus/cluster、位置门限、coasting/lost/reinit、predict；D disabled逐位等于B、missing speed回退、坏速度门限拒绝并回滚B后验、首帧速度误差优于B、部分速度+重复雷达保护、NaN/Inf/超量程不抛；TrackingService B→D→B切换/reset/fallback计数/未知算法拒绝/自定义ECHO注册切换；无geometry/disabled状态；registry误用异常。
+- 无硬件已验证：Loopback FastAPI `aim` 0.55s 6帧6ACK limit135→225°、STOP ack；PTY真实pyserial虚拟MCU；PTY注入LD2450帧给真实后端→TrackingService→D engine running/tracking输出。真机 LD2450/H65/舵机/MCU未验收；不做无依据“全部硬件正常”的声明。
+- 开发流程：工作必须在 `feature/raspberry-pi-integration` 分支（或后续新 feature），禁止直接改 main；每阶段小提交、`git diff --cached --check`、检查敏感/临时/构建产物（dist/node_modules/__pycache__/data 由 .gitignore排除）。提交身份 `wook-WYL <2172748820@qq.com>`，作者/committer保持一致；完成检查后 push（远端为私有 GitHub，PR #1 跟踪本分支）。历史 `main` 基线 `ba3317c` 不动，合并由维护者决定。文档/配置/固件版本需与提交一致；实物标定输出记录见部署文档。
+- 详细硬件步骤/标定表/阈值见 `docs/DEPLOYMENT_AND_CALIBRATION.md`；MATLAB v4.2 原始协议/算法源码本地目录不是本仓库依赖，仅作算法/向量参考。
 
-```python
-import json
-from urllib.request import urlopen
-from websockets.sync.client import connect
+## 9. 当前已知限制与注意事项
 
-host = "192.168.77.221:8100"
-with urlopen(f"http://{host}/api/geometry", timeout=5) as r:
-    print(json.load(r))
-with connect(f"ws://{host}/ws/radar", proxy=None) as ws:
-    for _ in range(2):
-        frame = json.loads(ws.recv(timeout=5))
-        print(frame["radar_id"], frame["timestamp_ns"], frame["targets"])
-```
-
-**以下为写操作示例**。仅在批准的独立测试环境中按需逐条执行。先确认没有其他操作者在记录。开始失败时不要继续，避免停止别人的实验。每条命令都不带请求体。
-
-```bash
-BASE=http://192.168.77.221:8100
-curl -fsS "$BASE/api/recording/status"
-curl -fsS -X POST "$BASE/api/recording/start"
-```
-
-```bash
-curl -fsS -X POST "$BASE/api/camera/capture"
-```
-
-```bash
-curl -fsS -X POST "$BASE/api/recording/stop"
-```
-
-## 核心数据结构
-
-后端使用 Python 字典。以下按实际传输键说明，对应 [types.ts](./frontend/src/types.ts) 的类型往往只是所需字段子集。整数表示 JSON 数字中的整值，数值可含小数。下表中的可空与可缺省不同。
-
-### Frame 与 Target
-
-| 层级及字段 | 类型与单位 | 语义 |
-|---|---|---|
-| Frame.radar_id | 字符串 | A 或 B。当前 UI 只枚举这两个键 |
-| frame_id | 整数，帧 | 每路随有效帧从 1 累加，服务重启重新开始，不能跨进程作全局主键 |
-| timestamp_ns | 整数，Unix ns | 软件处理帧时的系统时钟。不是雷达硬件同步时刻 |
-| relative_time_ms | 数值，ms | 相对 Store 创建时的单调时钟。不同会话可能共享基准，进程重启会重置 |
-| target_count | 整数，0–3 | 本帧非空槽位数，等于 targets 长度 |
-| targets | Target 数组 | 按槽序，仅含非空目标。无目标为 `[]` |
-| raw_frame | 字符串 | 原始 30 字节的十六进制文本，可用于复核解码 |
-| Target.slot | 整数，1–3 | 本帧位置，不能当作稳定身份 |
-| valid | 布尔 | 当前解析器只为非空槽输出 true |
-| x_mm、y_mm | 整数，mm | 特殊符号解码后的局部坐标 |
-| x_m、y_m | 数值，m | 各自除以 1000 |
-| distance_m、angle_deg | 数值，m、度 | 以本模块为原点的距离与角度 |
-| speed_cm_s、speed_m_s | 整数 cm/s、数值 m/s | 原始有符号径向速度，后者除以 100 |
-| resolution_mm | 整数，mm | 无符号距离分辨率字段 |
-| global_x_m、global_y_m | 可缺省数值，m | 统一平面位置 |
-| global_distance_m | 可缺省数值，m | 相对系统原点的距离 |
-| global_angle_deg | 可缺省数值或 null，度 | 相对系统正前方。原点附近为 null；几何未启用时整组 global 字段缺省 |
-
-### Device、Status、Geometry
-
-| 对象 | 字段及类型 | 含义 |
-|---|---|---|
-| Device | state 字符串、error 字符串或 null | connected、disconnected、disabled、error。最后一次错误在重新收帧后清除 |
-| Device | frames、failures 整数 | 线程生命周期内累计有效帧数、异常次数 |
-| Device | timestamp_ns 整数或 null、age_s 数值秒或 null、fps 数值帧/秒 | 最近一帧墙钟、按单调时钟计算的新鲜度、近期采样率 |
-| 雷达扩展 | radar_id 字符串、bytes_received 与 skipped_bytes 整数（字节） | 来源、累计接收量和解析跳过量 |
-| 相机扩展 | resolution 可缺省整数数组 | 采集到首帧后提供 [宽, 高]，像素 |
-| Status | radars 对象、camera 对象、gimbal 和 alarm 对象、recording 对象、geometry 对象 | 云台、报警实际只含 state，固定 disabled。前端类型没有穷举所有运行时字段 |
-| Geometry | enabled 布尔 | false 时只有这一项。true 时还包含下列字段 |
-| 已启用模型 | layout、source 字符串 | horizontal；computed 或 measured，后者表示直接指定中心距 |
-| 已启用模型 | radar_a_length_m、radar_b_length_m、gap_m、center_distance_m、range_m 数值米，half_angle_deg 数值度 | 板长、间距、实际采用的中心距和名义显示扇区 |
-| radars.A、radars.B | Pose 对象，x_m、y_m 数值米，yaw_deg 数值度 | 已含修正的有效位姿。此处 radars 与设备状态映射含义不同 |
-
-### Session、Photo 和记录状态
-
-| 对象 | 字段及类型 | 含义 |
-|---|---|---|
-| Session | session_id 字符串、state 字符串、frames 整数 | recording、finished、interrupted 或 error，双路记录行数 |
-| Session | start_ns 整数、end_ns 可缺省整数，Unix ns | 实验起止。中断时可能没有结束时间 |
-| Session | geometry 可缺省对象、error 可缺省字符串或 null | 开始时模型和停止结果。旧实验可能无模型 |
-| Photo | capture_id 字符串、session_id 字符串或 null | 抓拍标识及关联实验，未记录时为空 |
-| Photo | timestamp 整数 Unix ns、filename 字符串 | **键名不带 _ns**。值为图像采集时刻，文件名是 JPEG 基名 |
-| Photo | resolution 两个整数（像素）、trigger_type 字符串 | 宽、高，当前为 manual |
-| Status.recording | recording 布尔、session_id 字符串或 null、frames 整数、error 字符串或 null | 当前记录状态。空闲时 frames 归零，历史帧数查 Session |
-
-JS 的 Number 无法保留 Unix 纳秒整数。`api.decode` 通过 lossless-json 将 16 位及以上整数转 BigInt，`offset` 先对 BigInt 做差再转毫秒，显示日期先整除 1,000,000。不要先 JSON.parse 再转 BigInt。显示时区取浏览器本地时区，联调前核对两机时钟。
-
-## 前端架构
-
-### 组件与状态
-
-`main.tsx` → `App` → `Monitor` 或 `Analytics`。Monitor 组合 Radar、Picture、Info 和 Timeline，Analytics 组合 Chart 与 Picture，两页共用 Selector。只有 `/` 与 `/analytics` 两个页面，URL 含 `replay` 查询键时选择 Replay。`history.pushState` 和 popstate 处理导航，切换会暂停播放。sessionStorage 在标签页内保存实验 ID 与进度。清除浏览器状态不影响服务器记录。
-
-`api.request` 使用相对路径、no-store 和 15 秒超时。服务端中文 detail 优先，其次按状态码回退。`App` 在需要实验数据时加载列表与会话，切换选择或卸载通过 AbortController 取消旧请求。`experiment` 并行取详情及照片元数据，按会话过滤、按时间排序，逐页取 500 帧。还有下一页且已达 30,000 帧时停止，用最后一帧限定时长和照片。快照加载不会持续刷新正在记录的实验。
-
-### 实时与回放
-
-- `useLive` 只在实时监测且非 Replay 时工作，每 2 秒拉取状态；记录时再取实验起始时间。请求序号避免旧结果覆盖新状态。`api.listen` 根据当前协议选择 ws 或 wss。断开从 500 ms 起指数退避，最长 8 秒，收到消息重置退避。卸载关闭连接、取消重连和计时器。
-- Live 两路共用按到达顺序排列的缓冲，最多 100 帧且约 2.5 秒。相同来源的帧号不再递增时清缓冲。每 200 ms 检查各路本地收帧时间，超过 850 ms 未更新就移除该路。WS 断开清缓存，设备状态也必须为 connected。
-- `samples` 按来源取最新帧，再按槽向前找。`continuous` 要求时间间隔 $0\leq \Delta t<500$ ms 且局部位移小于 $0.8+0.003\Delta t$ m。缺槽、跳点会断开。短轨迹按历史点顺序渐变，不能用作身份关联。
-- 回放时 `performance.now()` 和 requestAnimationFrame 推进播放毫秒数，`stampAt` 加回会话 start_ns。`upper` 二分找首个时间严格更晚的帧，`windowAt` 取游标前 2.5 秒内的切片，游标与某路最后一帧相差超过 800 ms 则隐藏该路。二分假设时间戳按文件顺序非递减，系统时间回拨会影响定位。
-- `Picture` 实时使用原生 img。卸载时移除流 src，失败时约 2 秒重试。回放时用 findLast 找时间不晚于游标的照片，不建立实时连接。切换或暂停时取消旧动画帧。前端禁用重复提交只作用于当前组件，跨客户端冲突由后端判断。
-
-### 绘图与快速修改索引
-
-SVG 用每米 60 个用户单位。相对坐标映射为 $(u,v)=(60X,-60Y)$，随后由 viewBox 统一缩放平移到屏幕。局部图使用局部 x、y。统一图把扇区起点、两端、弧内各 90° 极值和系统原点计入联合边界，网格按并集裁剪，用 A 的 clipPath 裁切 B 得交集。原点标签和目标文字避让，点位不移动。统一图 A 实心、B 空心。`inRange` 检查的是局部半径和局部角度。
-
-ECharts 按来源和槽位生成系列，时间轴以实验开始为零，缺测或不连续时插入 null。前三张图用原始局部量，时间刻度最多一位小数。二维图根据实验快照选择局部或全局值，用可绘区域宽高比等比例定轴。照片定位在时序图用时间线，在各系列中寻找时间差小于 0.3 秒的最近样本作标记，没有建立照片与目标的身份关系。ResizeObserver 处理尺寸变化，清理函数断开观察并 dispose 图表。
-
-| 要改什么 | 首先查看 | 同步检查 |
-|---|---|---|
-| 雷达颜色、点型 | `style.css` 的 --a、--b，`Radar.tsx` 的 Fan、Unified | `Analytics.tsx` 的系列色与图例 |
-| 目标表、列定义 | `Monitor.tsx` 的 targets 表格 | `playback.ts` 的 describe，区分单双路 |
-| 曲线、坐标、筛选 | `Analytics.tsx` 的 Chart、axes | `continuous` 和快照兼容 |
-| 设备状态栏 | `Monitor.tsx` 的 Info、controls | `types.ts`、`main.py` 的 devices |
-| 增加控制按钮 | `Monitor.tsx` 的 Live 分支 | `api.ts`、错误提示、Replay 隔离、服务端校验 |
-| 增加 API | `backend/main.py` 的 create_app | 更新 `api.ts` 和 `types.ts`、接口示例及测试 |
-
-## 配置参数全表
-
-下表从 [config.yaml](./config.yaml) 逐项整理，列表使用零起始下标。示例值反映审查时的文件，实物更换后先核对路径与位姿。所有启用的参数都在后端启动时读取，重启后刷新 Live；旧实验不会被改写。单位为“—”表示无物理单位。
-
-| 参数路径 | 类型 | 当前示例值 | 单位 | 含义 | 修改影响 | 生效方式 |
-|---|---|---|---|---|---|---|
-| `server.host` | 字符串 | `192.168.77.221` | — | 绑定的本机有线 IP | 错误地址会导致启动失败 | 重启后端 |
-| `server.port` | 整数 | `8100` | 端口 | Uvicorn 监听端口 | 同步调整浏览器地址和开发代理 | 重启后端 |
-| `radars[0].id` | 字符串 | `A` | — | 来源键 | 前端固定识别 A、B，不可重复 | 重启后端 |
-| `radars[0].enabled` | 布尔 | `true` | — | 开启本路 | 关闭后保留禁用状态 | 重启后端 |
-| `radars[0].port` | 字符串 | `/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0` | 路径 | 固定 USB 口的串口链接 | 换口重查，重复物理路径会报错 | 重启后端 |
-| `radars[0].baudrate` | 整数 | `256000` | 波特 | 串口速率 | 不匹配会失去有效帧 | 重启后端 |
-| `radars[0].x_m` | 数值 | `0.0` | m | 旧横向位移 | 不参与当前投影 | 未使用 |
-| `radars[0].y_m` | 数值 | `0.0` | m | 旧纵向位移 | 不参与当前投影 | 未使用 |
-| `radars[0].yaw_deg` | 数值 | `0` | 度 | 旧偏角 | 不参与当前投影 | 未使用 |
-| `radars[1].id` | 字符串 | `B` | — | 来源键 | 前端固定识别 A、B，不可重复 | 重启后端 |
-| `radars[1].enabled` | 布尔 | `true` | — | 开启本路 | 关闭后保留禁用状态 | 重启后端 |
-| `radars[1].port` | 字符串 | `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2:1.0-port0` | 路径 | 固定 USB 口的串口链接 | 换口重查，重复物理路径会报错 | 重启后端 |
-| `radars[1].baudrate` | 整数 | `256000` | 波特 | 串口速率 | 不匹配会失去有效帧 | 重启后端 |
-| `radars[1].x_m` | 数值 | `0.0` | m | 旧横向位移 | 不参与当前投影 | 未使用 |
-| `radars[1].y_m` | 数值 | `0.0` | m | 旧纵向位移 | 不参与当前投影 | 未使用 |
-| `radars[1].yaw_deg` | 数值 | `0` | 度 | 旧偏角 | 不参与当前投影 | 未使用 |
-| `camera.enabled` | 布尔 | `true` | — | 相机线程开关 | 禁用后无流及抓拍 | 重启后端 |
-| `camera.device` | 字符串 | `/dev/v4l/by-id/usb-H65_USB_CAMERA_H65_USB_CAMERA-video-index0` | 路径 | V4L2 采集节点 | 错误节点会反复重连 | 重启后端 |
-| `camera.width` | 整数 | `1280` | px | 请求宽度 | 影响尺寸与带宽，实际值看状态 | 重启后端 |
-| `camera.height` | 整数 | `720` | px | 请求高度 | 影响尺寸与带宽，实际值看状态 | 重启后端 |
-| `camera.fps` | 整数 | `25` | 帧/秒 | 请求采集速率 | 设备协商结果可能不同 | 重启后端 |
-| `camera.format` | 字符串 | `MJPG` | FourCC | 请求视频编码 | 四字符，需设备支持 | 重启后端 |
-| `camera.buffer_size` | 整数 | `4` | 帧 | 请求驱动缓冲 | 延迟与容错，驱动可能忽略 | 重启后端 |
-| `camera.jpeg_quality` | 整数 | `95` | 质量数值 | OpenCV JPEG 质量 | 影响预览、照片大小与编码开销 | 重启后端 |
-| `gimbal.enabled` | 布尔 | `false` | — | 云台预留 | 当前状态固定 disabled | 未接入 |
-| `alarm.enabled` | 布尔 | `false` | — | 报警预留 | 当前状态固定 disabled | 未接入 |
-| `alarm.min_distance_m` | 数值 | `0.5` | m | 预留最小距离 | 当前不筛选目标 | 未接入 |
-| `alarm.max_distance_m` | 数值 | `5.0` | m | 预留最大距离 | 当前不筛选目标 | 未接入 |
-| `alarm.confirm_frames` | 整数 | `3` | 帧 | 预留确认帧数 | 当前无确认逻辑 | 未接入 |
-| `alarm.cooldown_seconds` | 整数 | `3` | 秒 | 预留冷却时长 | 当前无冷却逻辑 | 未接入 |
-| `storage.directory` | 字符串 | `data` | 路径 | 数据根目录，支持相对工程路径和绝对路径 | 影响新写入和可见历史，不自动迁移 | 重启后端 |
-| `geometry.enabled` | 布尔 | `true` | — | 启用投影 | 关闭后只保留局部量 | 重启后端 |
-| `geometry.layout` | 字符串 | `horizontal` | — | 名义中心排列 | 仅支持 horizontal | 重启后端 |
-| `geometry.radar_a_length_m` | 数值 | `0.05` | m | A 板长 0.001–1 | 影响公式中心距 | 重启后端 |
-| `geometry.radar_b_length_m` | 数值 | `0.05` | m | B 板长 0.001–1 | 影响公式中心距 | 重启后端 |
-| `geometry.gap_m` | 数值 | `0.4` | m | 边缘净距 0–12 | 未指定实测值时影响中心距 | 重启后端 |
-| `geometry.center_distance_m` | 数值或空 | `null` | m | 实测值 0.001–13 或 null | 非空优先于公式 | 重启后端 |
-| `geometry.yaw_a_deg` | 数值 | `-31.0` | 度 | A 偏角 ±180 | 改变 A 覆盖方向与全局值 | 重启后端 |
-| `geometry.yaw_b_deg` | 数值 | `31.0` | 度 | B 偏角 ±180 | 改变 B 覆盖方向与全局值 | 重启后端 |
-| `geometry.offset_a_x_m` | 数值 | `0.0` | m | A 沿系统 X 修正 ±1 | 正值右移 A | 重启后端 |
-| `geometry.offset_a_y_m` | 数值 | `0.0` | m | A 沿系统 Y 修正 ±1 | 正值前移 A | 重启后端 |
-| `geometry.offset_b_x_m` | 数值 | `0.0` | m | B 沿系统 X 修正 ±1 | 正值右移 B | 重启后端 |
-| `geometry.offset_b_y_m` | 数值 | `0.0` | m | B 沿系统 Y 修正 ±1 | 正值前移 B | 重启后端 |
-
-配置校验以 `geometry.py` 为准。启用时只接受 horizontal，数值必须有限，不接受布尔量冒充数值。直接指定中心距仍检查板长、净距。当前运行文件未列出可选的 `server.origins`，代码默认使用空列表。如确需独立前端源，后端只允许显式来源列表，禁止通配符。通常优先使用同源静态托管或 Vite 代理。
-
-## 数据存储与历史兼容
-
-- **创建**。`Store.start` 持 RLock，生成 UUID 的 hex 值，创建 `sessions/<id>/`，以排他创建模式打开行缓冲的 `frames.jsonl`，写开始事件，再保存 `metadata.json`。成功后才设置 current。一个服务同时只有一组记录。
-- **写入**。每条帧 JSON 带换行，字段见 Frame。两路共用一把锁。正在记录的 metadata 文件不会逐帧刷新，在线详情从内存读。`events.jsonl` 各行包含 type 和 timestamp_ns，当前类型为 start、capture、stop，capture 另带 capture_id。事件时间与 JPEG 采集时间可不同。
-- **抓拍**。`captures/<id>.jpg` 先写原画面 JPEG，再写同名 JSON。取 Store 锁时决定 session_id。相机时间戳取自图像本身，可能与按钮点击存在时间差。文件系统异常时尝试撤销本次照片和元数据。没有实验时仍可抓拍。
-- **收尾**。`Store.stop` 关闭帧文件、写停止事件及结束时间。状态可能为 finished 或 error。帧写入失败时记录错误并尝试停止。`save` 对 JSON 先写 .part 再同目录替换，不保证断电时数据已全部落盘。JPEG 和 JSONL 不具备跨文件事务。
-- **恢复**。启动扫描 metadata，将遗留的 recording 尝试转为 interrupted，按可读完整行重计。`rows` 跳过缺尾换行的行，完整但损坏的 JSON 仍会报错。扫描捕获 OSError 或 ValueError 时记录错误并结束该轮扫描。缺元数据的孤立目录不会自动重建。先复制原件再排查。
-- **读取**。列表按 start_ns 降序，照片按 timestamp 降序。帧分页用 islice 从头跳过前页并多读一行判断 has_more，深分页有成本。CSV 使用 csv.writer 逐帧生成，targets 再编码为标准 JSON 字符串。用 csv.DictReader 后对 targets 调用 json.loads，不能直接按逗号拆分。
-- **兼容**。保留原始帧与单位，优先添加可选字段。读旧记录用存在性判断区分缺少几何、几何关闭及有效快照。不要在读取时套用当前安装值，也不要把旧实验标成新版本已标定结果。迁移时同时保留 sessions 和 captures 的 ID 与关联关系。
-
-## 舵机及控制模块二次开发
-
-**以下均为建议，当前工程没有执行器驱动、控制 API、目标融合或自动抓拍。** 当前 devices 固定报告 gimbal 和 alarm 为 disabled，自动联动按钮禁用。不要只把 YAML 开关改成 true 就连接执行器。
-
-### 在现有生命周期内接入
-
-1. 在 `create_app` 的 lifespan 中复用 radars、camera 和 store。等采集对象构造后再把只读快照获取函数交给独立控制任务。不要重复打开串口、相机或启动第二个采集服务。
-2. 从每个 `Radar.latest` 读取已发布帧。可在设备锁下只复制引用和最近单调时刻，释放后再处理。`status()` 内部也会加同一把普通锁，不要持锁再次调用。用 state、age_s、帧号是否推进和任务实际等待时长共同判断。断线、错误、空帧、重复旧帧或超时后立即清除旧期望值，执行经过实物验证的安全停控策略。
-3. 读取 `global_x_m`、`global_y_m` 和 `global_angle_deg`，检查字段存在、有限且角度不为 null。缺标定或几何关闭时禁止把局部角度冒充全局角度。槽位切换时重新确认目标。
-4. 双雷达可能看到同一个人。最初联调建议人为指定单一来源和唯一候选，候选不明确时暂停。避免把 A、B 当成两次独立动作，未定义关联和去重前不要在两路之间自动切换。
-5. 采用可停止的独立线程或异步任务。控制输入按最新值覆盖，设置最大等待时长和看门狗。禁止在雷达读取回调、WS 发送循环或事件循环内执行阻塞式机械等待。状态回传和日志也要有界。
-6. 雷达全局方位角以双雷达中点为基准。若云台轴心为 $(x_c,y_c)$，先考虑 $\operatorname{atan2}(X-x_c,Y-y_c)$。这只给出几何方向。仍需标定轴心、相机光轴、舵机零位、方向、比例、死区、机械限位与失效策略。先离线检查，再在受控条件下验证。
-
-以下伪代码只定义数据契约，`快照`、`停控` 等为未来接口名称，不可直接运行。
-
-```text
-每个控制周期
-  取得指定来源的状态、帧、最近收帧时刻
-  若未授权、非在线、超过新鲜度或没有唯一可信目标
-      清空待执行指令，停控，本周期结束
-  若当前帧已处理
-      不重复产生动作，继续监视失效期限
-  如果缺少全局位置、角度为空或未完成机械标定
-      停控，本周期结束
-  由标定模型检查方向与限位
-  只将通过检查的最新请求交给独立控制任务
-```
-
-### 建议的状态与前端契约
-
-- 可新增只读 `GET /api/control/status` 返回 enabled、state、选定来源、最近输入年龄、标定是否有效和错误原因。需要写操作时另设计有授权、幂等及失效保护的使能请求。此路径仅为规划，不在现有路由表内。
-- 在 `Monitor.tsx` 的 Live 分支把自动联动按钮接到真实后端确认状态，未连接、未标定或无权限时禁用，失败恢复原显示。Replay 不发送动作，后端也必须校验，不能只靠按钮禁用。
-- 确需复用抓拍时，在独立任务中调用已有 `camera.jpeg()`，检查结果非空后交给 `store.capture(image)`。现有实现固定写 manual。开发自动流程前先扩展触发来源和事件关联，避免将自动动作错记为人工，保留原调用兼容。
-- 未来报警事件可沿用 `Store.event` 的 JSONL 形式，新增明确的事件类型、关联照片、来源帧和响应时间。使用 Store 的同步边界核实实验仍在记录，避免跨会话写入。未记录时另定义清晰策略。图片可解码不能证明拍到了指定目标。
-- 退出时先禁止接收新动作，停止控制任务并等待其结束，按设备要求进入安全状态、释放控制资源，再关闭共享采集与文件。启动失败和取消路径同样要安排清理。
-
-## GitHub 双人协作开发流程
-
-以下是仓库由负责人另行建立、确认可共享之后的操作指引。命令示例不会自动运行。使用个人凭据管理工具，不在 URL 或配置文件中嵌入令牌。
-
-| 分支 | 建议用途 |
-|---|---|
-| `main` | 能稳定演示、已验收的版本 |
-| `feature/data-ui` | 数据解析、存储、API 和前端 |
-| `feature/control` | 控制模块和约定的接入点 |
-
-**首次克隆，在 PC 开发目录。** 先与搭档约定谁维护接口、配置结构与公共组件。每人只选自己的分支。
-
-```bash
-read -r -p '团队确认的仓库地址：' REPO
-git clone "$REPO" RadarSense
-cd RadarSense
-git switch main
-git pull --ff-only origin main
-BRANCH=feature/data-ui
-git switch -c "$BRANCH"
-```
-
-控制开发者将 BRANCH 换为 `feature/control`。若远端已有个人分支，用 `git fetch origin` 后执行 `git switch --track "origin/$BRANCH"`。已有本地分支直接切换。
-
-**跟进主分支。** 先确认工作区干净，避免混入未提交内容。合并公共接口变化后再做自己的改动。
-
-```bash
-git status --short
-git fetch origin
-git merge origin/main
-git diff --check
-```
-
-遇到冲突先把接口、数据字段和单位讨论清楚，逐个解决，重新跑验收。不要盲目用一方版本覆盖另一方。
-
-**提交与发起 Pull Request。** 以下为将来文档改动的示例。根据实际改动逐个列出需要的文件，先检查差异，禁止把实验目录或环境文件一并提交。
-
-```bash
-git diff
-git add -- README.md USER_GUIDE.md DEVELOPMENT.md
-git diff --cached --stat
-git diff --cached --check
-git diff --cached
-git commit -m "补充部署步骤与接口说明"
-git push -u origin HEAD
-```
-
-在 GitHub 将个人分支向 main 发起 Pull Request，写明改动、接口与配置兼容性、已测硬件和未测项。搭档复核后再合并。包含真实画面的截图应先征得同意或脱敏。不要公开 SSH 配置、令牌、人员信息和实验原件。
-
-**配置分工。** 共享 `config.yaml` 作为可解析基线，提交前由双方确认可公开的示例地址和设备路径。每台树莓派单独复制一份 `config.local.yaml`，由 `RADARSENSE_CONFIG` 指定。两人只在变更配置结构时共同审查共享文件，物理间距、USB、IP 和目录差异留在本机副本。新增字段后手动同步完整副本。`.gitignore` 不会取消已跟踪文件，定期用 `git ls-files` 和暂存差异复核。
-
-**回退与标签。** 合并、真机验收并确认 main 指向演示提交后，再约定唯一标签名。在稳定分支标记并单独推送该标签。已共享的错误提交建议在修复分支使用 git revert 产生反向提交，再走评审，不改写公共历史。
-
-```bash
-git switch main
-git pull --ff-only origin main
-git log -1 --oneline
-read -r -p '已确认的新标签名：' TAG
-git tag -a "$TAG" -m "课程演示验收版本"
-git push origin "refs/tags/$TAG"
-```
-
-```bash
-git switch -c fix/revert-demo
-git log --oneline -10
-read -r -p '需撤销的普通提交哈希：' BAD
-git revert "$BAD"
-```
-
-合并提交需先确认父分支，不能直接套用普通提交示例。现场回退优先用已验证的完整交付包，确认旧版能读当前实验和配置，保留数据原件与当前版本备份。源码标签本身不含构建产物。
-
-## 开发验收清单
-
-以下是未来每次发布前的检查计划。涉及设备、抓拍、启停和记录的项目需要独立测试时段与临时存储配置，不能与正式采集并开。生产数据只读核对。勾选项不表示本次文档工作已执行这些测试。
-
-- [ ] **依赖和启动**　在专用 venv 执行 pip check，确认唯一进程绑定有线地址，health 与 status 正常。
-- [ ] **双雷达**　确认 by-path 不同，A、B 均推进，观察 bytes_received、skipped_bytes 与空帧。用协议样本验证符号、半帧、粘包、错位恢复。
-- [ ] **相机**　确认 resolution、fps、新鲜度和 MJPEG，多个客户端共用采集，失联不保存过期图像。
-- [ ] **WebSocket**　确认每条为单雷达帧，验证多客户端、慢客户端、断开重连及帧号重置。
-- [ ] **抓拍与记录**　在隔离数据目录启动、抓拍、停止，核对 JPEG 可解码、会话关联和 finished。检查重复操作、离线及存储错误的反应。
-- [ ] **历史与 CSV**　逐页比对 JSONL，核对导出行数和 targets，验证旧实验无几何、长实验截断提示及照片时间匹配。
-- [ ] **空间模型**　跑理论点、不同板长和间距、正负偏角、实测覆盖、非法值、零距离角度和历史快照不变性检查。
-- [ ] **浏览器**　检查 Live、Replay、Analytics、拖动倍速、筛选、切换后 WS 和 MJPEG 释放且回放没有写请求。检查 1920×1080、1536×864、1366×768。
-- [ ] **前端构建**　在独立副本执行 npm ci、npm run check、npm run build，确认锁文件一致，检查分块警告和空文件。
-- [ ] **部署**　备份前版，校验静态资源哈希，确认数据目录未被替换。检查首页、分析页刷新、接口文档、图像与 CSV，验证断开 SSH 后的预期运行方式。
-
-正式源码提供 `install.sh` 的 pip check、前端 check/build 脚本及运行诊断接口。没有随源码交付的 pytest 套件、Playwright 测试工程或 npm test 脚本。以往独立临时环境或 PC 使用的测试脚本和截图不是安装依赖，也不保证在换机后存在。重新验收时请单独记录版本、测试条件、结果和未测试项。
-
-[返回项目首页](./README.md) · [查看演示及故障排查](./USER_GUIDE.md#常见问题排查)
+- `config.yaml` 中 `radars[*].port`/`camera.device` 为旧/示例路径；无实物时状态离线属预期。装实物前必须按标定文档确认并修改；当前无自动生成 `config.local.yaml`。
+- 云台：真实 MCU 固件不在本仓库；真实 ACK 时延、TTL回中、PWM/限位/回差/方向/电流尚未实测。Python `pwm_us`仅理论值；`VirtualServo`不模拟真实TTL/PWM；`release_dtr/rts`/`boot_delay`按MATLAB v4.2默认，具体板卡需实测。掉线健康检查修复已在无硬件路径消失回归验证；实际 USB 拔插仍建议现场复测并查 `last_disconnect_reason/last_ack/ack_timeouts/protocol_errors`。前端底栏仅显示状态（`connected`→在线，`disconnected`→离线，`disabled`→未启用，`error`→异常）；跟踪/云台详细状态用 API。
+- 跟踪：单主目标（不是多目标）；默认B；D速度方差/门限/几何为保守占位未标定；真实传感器噪声/多径/遮挡下精度未知；无自动云台联动、无UI轨迹/切换按钮、无位姿持久化；`tracking.latest`只保留最近一次快照。
+- 安装几何为 MATLAB推荐名义值，不是实测；改几何影响新帧/新实验投影及前端扇区。旧实验快照保留不改写。
+- 原始 P5-A 功能文件/旧文档中少量历史措辞已被本更新覆盖；若看到 192.168.77.221/0.40m/±31外展/“云台未实现”等是历史快照，以当前 README/USER_GUIDE/config/本文件及 docs/ 为准。

@@ -1,447 +1,124 @@
 # RadarSense 用户使用手册
 
-[返回项目首页](./README.md) · [开发与二次开发文档](./DEVELOPMENT.md)
+> 更新：2026-12-20，适用开发分支 `feature/raspberry-pi-integration`。本手册面向树莓派和浏览器使用者；硬件安装/标定的详细数值方法见 [实物部署与标定操作](./docs/DEPLOYMENT_AND_CALIBRATION.md)。当前实物尚未接入：页面/Api 显示离线是真实状态，不是软件故障。
 
-**目录**
+## 1. 系统能做什么
 
-1. [系统简介](#系统简介)
-2. [硬件准备](#硬件准备)
-3. [网络连接](#网络连接)
-4. [首次安装与部署](#首次安装与部署)
-5. [硬件识别与配置](#硬件识别与配置)
-6. [双雷达安装与几何参数配置](#双雷达安装与几何参数配置)
-7. [实时监测页面](#实时监测页面)
-8. [实验分析页面](#实验分析页面)
-9. [历史回放](#历史回放)
-10. [实验数据管理](#实验数据管理)
-11. [标准功能验收与答辩演示](#标准功能验收与答辩演示)
-12. [常见问题排查](#常见问题排查)
+- 两块 LD2450 各自通过 USB-TTL 串口接入，后端解析官方 30 字节帧并在统一全局坐标系给出目标位置/径向速度；H65 USB 摄像头提供 MJPEG 预览、手动抓拍。
+- 浏览器 `/` 实时监测（雷达图、目标表、相机画面、记录/抓拍）；`/analytics` 回看实验曲线、二维轨迹、照片和 CSV；Replay 回放历史。
+- 阶段二新增：MATLAB v4.2 兼容云台协议/控制（270° 水平舵机、限速、TTL、ACK、STOP）、Linux 云台串口自动识别、MATLAB 推荐名义安装几何。
+- 阶段三新增：单主目标 B（纯位置 CV-Kalman）与 D（径向速度辅助 CV-EKF）跟踪、运行时开关、D 自动回退 B；目前跟踪结果只通过接口读取，**不自动驱动云台**。
 
-## 系统简介
+## 2. 网络与访问
 
-这套设备用两路毫米波雷达记录运动目标相对于各自模块的位置，用摄像头提供画面。树莓派负责采集、计算和保存，PC 只需要浏览器。课程实验可先让一人走近、横移、离开，再把两路读数和同时段照片放在一起复核。
+- 当前树莓派有线口 `eth0` 地址是 `192.168.137.191/24`（DHCP，可能变化）；`wlan0` 是另一个地址。后端 `config.yaml` 的 `server.host: 0.0.0.0` 监听所有本机接口、端口 `8100`，所以有线/本机均可访问；如只想暴露有线口可改成实际有线 IP 并重启。
+- 浏览器打开 `http://192.168.137.191:8100/`（换成当时 `ip -br addr` 得到的地址）。Windows 可用 `ssh 用户名@地址` 登录；当前 SSH 用户 `wook`，家目录 `/home/wook/RadarSense`。
+- 接口**没有登录鉴权**，能访问 8100 的设备可以抓拍、启停记录、发送云台指令；仅在可信网络使用，不要在公共无线网络开放端口。详见部署文档的网络安全说明。
 
-首次部署按下文顺序操作。若只是展示已安装的设备，先打开 `/api/status`，确认三台设备在线，再跳到[五分钟演示](#标准功能验收与答辩演示)。下文所说的工程根目录是能同时看到 `start.sh` 和 `config.yaml` 的目录。
-
-## 硬件准备
-
-| 物品 | 数量 | 连接与用途 |
-|---|---:|---|
-| Raspberry Pi 5 与可启动的存储介质 | 各 1 | 运行 Debian 12 ARM64 与后端，目标机可采用 8 GB 版、无桌面环境 |
-| LD2450 | 2 | 左 A、右 B，安装在同一水平面 |
-| USB 转 TTL 模块 | 2 | 当前为 CH340，每路雷达独占一个适配器和固定 USB 口 |
-| H65 USB 摄像头 | 1 | 接树莓派 USB，使用视频采集节点 |
-| 网线 | 1 根 | PC 直连树莓派，或接入已有可信有线网络 |
-| 合适的供电设备 | 1 套 | 按树莓派、雷达和适配器的实际规格配置 |
-| PC 与现代浏览器 | 1 台 | 有线访问，建议使用较新的 Edge 或 Chrome |
-
-先断电再接线。按已确认的只读链路，将每块雷达的 TX 接到对应适配器 RX，并连接共同参考地。现有程序无需向雷达发送配置，适配器 TX 无需用于采集。给两条线及固定 USB 口贴上 A、B 标签。
-
-**接线前自行核对**模块丝印、供电要求、逻辑电平、接插件朝向与适配器档位。工程代码无法确定线色、电压和引脚顺序。无法核实前不要通电。相机先固定并核对上下方向。演示前征得入镜人员同意。
-
-## 网络连接
-
-1. 接好网线，确认两端链路正常。直连时两端须已有可互通的地址。没有 DHCP 或可用地址时，先按实验室网络方案取得地址，不要照搬示例或覆盖已有网络设置。
-2. 在树莓派本地终端或已有管理终端查看有线接口。无屏设备首次连接可从已配置的地址记录或路由器租约中查找。`eth0` 是示例，实际名称以输出为准。
-3. PC 确认本机有线地址。Windows 用 `ipconfig`，Linux 用 `ip -br addr`。直连时通常在同一子网且地址不能重复。不要把 PC 地址填到树莓派的 `server.host`。
-
-**树莓派**
+## 3. 服务启停与基本检查
 
 ```bash
-ip -br link
+cd /home/wook/RadarSense
+git branch --show-current                  # 应为 feature/raspberry-pi-integration
+~/.venvs/radarsense/bin/python --version   # 当前实际 3.13.5；历史目标 3.11 也可用（需依赖兼容）
+~/.venvs/radarsense/bin/python -m pip check
+
+# 若项目服务尚未运行，前台启动（Ctrl+C 正常退出；同项目根目录有锁，不能重复启动）
+bash start.sh
+
+# 另开终端/PC：
+curl -fsS http://127.0.0.1:8100/api/health
+curl -fsS http://127.0.0.1:8100/api/status
+curl -fsS http://127.0.0.1:8100/api/geometry
+curl -fsS http://127.0.0.1:8100/api/gimbal/status
+curl -fsS http://127.0.0.1:8100/api/tracking/status
+```
+
+- `/api/health` 只表示 HTTP 服务存活；`/api/status` 判断雷达/相机/云台/记录实际状态。`/api/status` 顶层现包含 `tracking`，`gimbal` 为实时状态。
+- 无硬件时预期：`radars.A/B.state=disconnected`、`camera.state=disconnected`、`gimbal.state=disconnected`（或 `disabled` 如配置关闭）、`tracking.state=running` 但 `latest.status=lost`/观测数为 0。日志中的相机 OpenCV 重试警告不代表服务退出。
+- 前台停止用 `Ctrl+C`；若由后台启动，先 `curl -fsS http://127.0.0.1:8100/api/health` 查 PID，再用 `kill -INT <pid>`（不要杀错其他进程）。修改配置后需要重启后端才生效。
+- 前端源码/静态资源变更：`cd frontend && npm run check && npm run build`；构建产物 `frontend/dist/` 被 `.gitignore` 忽略，仅改源码不会自动刷新已打开页面，需重新构建并刷新浏览器。正式运行不需要 Vite。
+
+## 4. 首次接入实物：先识别设备，再拷贝路径
+
+> 详细机械/电气/标定流程见 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。以下为快速操作要点，**断电接线、舵机先空载限流**。
+
+```bash
 ip -br addr
-ip -br addr show eth0
+ls -l /dev/serial/by-path/ /dev/serial/by-id/ /dev/v4l/by-id/
+id                                   # 雷达/相机用户需在 dialout/video 组
+curl -fsS http://127.0.0.1:8100/api/gimbal/ports
 ```
 
-**PC 终端**。以下命令使用 Bash，Windows PowerShell 可直接用 `ping 192.168.77.221` 和 `ssh 用户名@192.168.77.221`，替换实际用户名及 IP。使用设备所有者提供的账户和实际地址。首次登录先核对主机指纹，密码只在 SSH 提示中输入。
-
-```bash
-PI=192.168.77.221
-read -r -p '树莓派登录用户名：' PI_USER
-ping -c 3 "$PI"
-ssh "$PI_USER@$PI"
-```
-
-ping 超时也可能是网络不响应 ICMP，请结合 SSH 和 HTTP 判断。登录后终端执行位置变为树莓派。换机时先将 `server.host` 改为新树莓派**已经拥有**的有线 IPv4 地址，再启动服务。`server.port` 示例为 8100。改 YAML 不会给网卡分配地址。
-
-**PC 浏览器**打开 `http://192.168.77.221:8100/`。后文所有 URL 都需要换成自己的地址和端口。`/api/health` 返回进程号说明后端可达，`/api/devices` 才能判断硬件。系统没有登录鉴权，能访问的客户端可以抓拍或控制记录，请限制在可信有线网络使用。
-
-## 首次安装与部署
-
-### 判断交付形式
-
-| 手上有什么 | 应做什么 |
-|---|---|
-| 含完整静态资源的交付包 | 解压到新目录，核对资源，安装 Python 依赖。无需 Node 常驻 |
-| 仓库源码或缺少静态资源的压缩包 | 使用锁文件构建前端，再启动后端 |
-| 已部署的运行设备 | 先查进程和记录状态，不要再启动第二份服务 |
-
-**PC** 可用下面的命令复制交付包，按提示输入已知文件名及设备地址。
-
-```bash
-read -r -p '本机压缩包路径：' PACKAGE
-read -r -p '树莓派 用户名@有线IP：' DEST
-scp "$PACKAGE" "$DEST:~/RadarSense-delivery.tar.gz"
-```
-
-**树莓派，路径一**。先查看归档清单，只解压可信包。以下命令要求压缩包顶层直接包含 `backend/` 和 `start.sh`。若已有同名目录，先选择另一个新目录，避免覆盖原数据。
-
-```bash
-tar -tzf "$HOME/RadarSense-delivery.tar.gz" | head -30
-mkdir "$HOME/RadarSense" && tar -xzf "$HOME/RadarSense-delivery.tar.gz" -C "$HOME/RadarSense"
-```
-
-**树莓派，路径二**。获得项目维护者确认的仓库地址和访问权限后执行。若无外网，可在 PC 克隆、构建，再用可信离线介质传输带静态资源的工程。
-
-```bash
-read -r -p '实际仓库地址：' REPO
-git clone "$REPO" "$HOME/RadarSense"
-```
-
-### 准备 Python 环境
-
-**树莓派**。下文用 `$HOME/RadarSense` 表示工程根目录，若路径不同请相应调整。
-
-```bash
-cd "$HOME/RadarSense"
-python3 --version
-command -v python3
-command -v git
-command -v curl
-df -h .
-```
-
-建议使用 Python 3.11。若缺少 venv、Git 或诊断工具，由有权限的人员在 Debian 上按需安装。下面的命令会更新软件包索引并安装系统软件，已具备时跳过。不要用 sudo 安装 Python 包。
-
-```bash
-sudo apt-get update
-sudo apt-get install python3-venv git curl usbutils v4l-utils
-```
-
-```bash
-cd "$HOME/RadarSense"
-export RADARSENSE_VENV="$HOME/.venvs/radarsense"
-bash install.sh
-"$RADARSENSE_VENV/bin/python" -m pip check
-```
-
-安装脚本按需创建虚拟环境，只接受预编译 wheel，然后检查依赖。不要使用工程里遗留的 `.venv`。安装需要可用的依赖源，离线时需事先准备匹配 Python 3.11 与 ARM64 的完整 wheel 集合。提示找不到发行包时，先核对架构、Python 版本、包源及网络，不要随意改版本。自定义环境变量需在每个新终端重新设置。
-
-### 检查与构建前端
-
-**树莓派**先检查交付资源。确认 `index.html` 非空，`assets/` 包含相应 JS 和 CSS，最后一条检查不应打印空文件。
-
-```bash
-cd "$HOME/RadarSense"
-ls -lh frontend/dist/index.html frontend/dist/assets/
-find frontend/dist -type f -empty
-```
-
-若缺失，请在**准备构建的 PC 或树莓派**上的新源码副本执行。建议 Node.js 22.12 或更高的兼容版本并配套 npm。`npm ci` 会重装该副本的依赖，`npm run build` 会更新该副本的 dist。不要在提供演示的现场目录直接覆盖构建。
-
-```bash
-cd "$HOME/RadarSense/frontend"
-node -v
-npm -v
-npm ci
-npm run build
-test -s dist/index.html && ls -lh dist/assets/
-find dist -type f -empty
-```
-
-在 PC 构建时，把整个 `dist` 连同 `assets` 放在目标树莓派工程的 `frontend/` 下。仅传生成物，不传 PC 的 `node_modules`。已有版本先独立备份，避免新旧资源混用。后端启动时决定是否挂载页面，补齐 dist 后需要重新启动。
-
-### 启动与停止
-
-先完成下两节的设备路径和几何配置。**树莓派**在工程根目录检查监听状态。`ss` 只出现表头通常表示该端口无人监听。
-
-```bash
-cd "$HOME/RadarSense"
-ss -ltnp 'sport = :8100'
-```
-
-若已有服务，从另一终端检查以下接口。端口空闲且确认没有其他采集进程时才执行 `bash start.sh`。
-
-```bash
-BASE=http://192.168.77.221:8100
-curl -fsS "$BASE/api/health"
-curl -fsS "$BASE/api/recording/status"
-curl -fsS "$BASE/api/status"
-```
-
-**前台运行**便于首次诊断。脚本自行切换到工程根目录。保持 SSH 会话打开，在 PC 浏览器访问首页。先在页面停止记录，确认已保存后按 Ctrl+C。
-
-```bash
-bash "$HOME/RadarSense/start.sh"
-```
-
-**后台运行**可在断开 SSH 后继续服务。与前台方式二选一。日志写入个人状态目录，长时间运行要检查空间。
-
-```bash
-cd "$HOME/RadarSense"
-mkdir -p "$HOME/.local/state/radarsense"
-nohup bash start.sh >>"$HOME/.local/state/radarsense/server.log" 2>&1 </dev/null &
-echo "本次启动 PID 为 $!"
-```
-
-**安全停止后台服务**。在同一树莓派终端设好 `BASE`。先看记录状态，若正在记录，让操作者从 Live 页面完成保存。以下检查会显示当前进程工作目录和启动参数。
-
-```bash
-BASE=http://192.168.77.221:8100
-curl -fsS "$BASE/api/recording/status"
-PID=$(curl -fsS "$BASE/api/health" | python3 -c 'import sys,json; print(int(json.load(sys.stdin)["pid"]))')
-readlink -f "/proc/$PID/cwd"
-ps -p "$PID" -o user,pid,args
-```
-
-仅在目录、用户及 `backend.main` 均符合预期，且 `recording` 为 false 后，才在原终端执行下面命令。它会停止整个服务并断开所有客户端。不要用历史 PID，也不要终止不明进程。
-
-```bash
-kill -TERM "$PID"
-ss -ltnp 'sport = :8100'
-```
-
-等待旧进程退出、端口释放，再执行前台或后台启动步骤。重启后 PID 会改变。脚本未安装开机服务，断电恢复后须重新启动。正常关机前先停止记录及服务，完成磁盘写入。
-
-## 硬件识别与配置
-
-在**树莓派**执行下表命令。设备不存在时某些目录会缺失。不要另开串口监视器或第二个相机程序与后端争用设备。
-
-| 只读命令 | 用途与判断 |
-|---|---|
-| `lsusb` | 比对两只 USB 串口适配器和摄像头是否枚举 |
-| `ls -l /dev/ttyUSB*` | 看当前编号、所有者与设备组。重启后 0、1 可能互换 |
-| `ls -l /dev/serial/by-path/` | 看实际 USB 端口拓扑与 tty 的映射，作为 A、B 绑定依据 |
-| `ls -l /dev/serial/by-id/` | 核对适配器标识。两个同型号 CH340 可能缺少唯一序列号，链接不足以区分两路 |
-| `v4l2-ctl --list-devices` | 按相机名称查看其关联的视频节点 |
-| `ls -l /dev/v4l/by-id/` | 查 H65 的稳定链接，当前配置使用 video-index0 |
-| `groups` | 核对登录用户的组。常见为 dialout 和 video，以设备实际权限为准 |
-| `vcgencmd get_throttled` | 可用时检查树莓派节流标志。非零时保留完整输出并检查供电、散热和历史状态。命令不存在不代表设备故障 |
-
-**确认左右对应**。首次装配、停服且安全断电时先接好左侧模块和适配器。开机记下唯一的 by-path，标作 A。按相同方式补接 B，确认新增链接。也可沿线缆追踪到固定端口标签。两条链接应指向不同 tty。换 USB 口后重新核对，不要凭 tty 编号猜左右。
-
-用编辑器打开实际配置。建议保留共享配置，复制为本机专用文件。以下第一条复制命令不会覆盖已有副本。启动前在同一终端设置环境变量。若使用 nano，按 Ctrl+O 和回车保存，Ctrl+X 退出。
-
-```bash
-cd "$HOME/RadarSense"
-cp -n config.yaml config.local.yaml
-export RADARSENSE_CONFIG="$PWD/config.local.yaml"
-nano "$RADARSENSE_CONFIG"
-```
-
-在 `radars` 列表分别找到 `id: A`、`id: B`，填写各自 `port` 的完整 by-path，保持 `baudrate: 256000`。只使用一块时将另一项的 `enabled` 改为 false。启动后分别切换单雷达视图，用靠近一侧的移动目标交叉确认。两侧视野高度重叠时优先以线缆核对为准。
-
-相机有多个节点时先核对 H65 名称、by-id 链接及视频采集能力。确认没有服务占用相机时，可用下列查询，将节点名替换为实际候选项。
-
-```bash
-v4l2-ctl -d /dev/video0 --all
-v4l2-ctl -d /dev/video0 --list-formats-ext
-```
-
-选支持 Video Capture 和所需 MJPG 模式的节点，将对应稳定路径填入 `camera.device`。没有相机可以关闭 `camera.enabled`，独立使用雷达。若权限不够，请管理员按设备组授权并重新登录。不要把设备权限开放给全部用户。
-
-## 双雷达安装与几何参数配置
-
-### 先确定测量基准
-
-站在两块板后面朝监测区看，A 在左、B 在右，同一水平面上两块板的名义中心连线沿 X 轴。中点为系统原点，正 X 向右，正 Y 向前。方位角从前方起算，向右为正。Yaw 是水平转向，不能用于修正俯仰、翻滚或高度差。
-
-**所有长度填米，角度填度。** 用尺量横向板长 $L_A,L_B$，再量相邻边缘之间的净空 $g$。两板平行时名义中心距为
-
-$$
-d = L_A / 2 + g + L_B / 2
-$$
-
-两板各 50 mm，净空 40 mm 时，25 + 40 + 25 = 90 mm。零修正时 A 在左侧 −45 mm，B 在右侧 +45 mm。`gap_m: 0.04` 表示 40 mm，`0.40` 表示 400 mm，直接写 `40` 会超出校验范围。
-
-| 字段（位于 `geometry`） | 使用规则 |
-|---|---|
-| `enabled`、`layout` | 启用时用 `true` 和 `horizontal`。horizontal 指中心排列方向，允许两块板朝向不同 |
-| `radar_a_length_m`、`radar_b_length_m` | 分别填各板实际水平长度，各 0.001–1 m |
-| `gap_m` | 净间距，允许 0–12 m。平行安装且没有指定实测中心距时只改此项 |
-| `center_distance_m` | 填 `null` 使用公式。实测中心距 0.001–13 m 优先，板长和净距仍需合法 |
-| `yaw_a_deg`、`yaw_b_deg` | 各 −180° 至 +180°，左偏负、右偏正。旋转后重新测量两中心之间距离 |
-| `offset_a_x_m`、`offset_a_y_m`、`offset_b_x_m`、`offset_b_y_m` | 对名义中心沿系统 X、Y 轴平移，各 ±1 m。正值向右或向前，未实测先填 0 |
-
-启用时仅按上表确定安装位姿，`radars` 中的旧 `x_m`、`y_m`、`yaw_deg` 不叠加。关闭或缺少整段几何配置时保留局部测量。不要把实测中心距与原点修正重复相加。
-
-### 四种配置示例
-
-**示例一，平行安装基准。** 将原配置中的同名段替换为以下内容，文件中只应有一个 `geometry`。这是 40 mm 的装配示例。
-
-```yaml
-geometry:
-  enabled: true
-  layout: horizontal
-  radar_a_length_m: 0.05
-  radar_b_length_m: 0.05
-  gap_m: 0.04
-  center_distance_m: null
-  yaw_a_deg: 0.0
-  yaw_b_deg: 0.0
-  offset_a_x_m: 0.0
-  offset_a_y_m: 0.0
-  offset_b_x_m: 0.0
-  offset_b_y_m: 0.0
-```
-
-以下三个示例**分别以示例一为起点**，仅替换段内展示的字段，保持原缩进和其他字段。
-
-**示例二，净间距 200 mm。** 中心距应为 250 mm，两个原点的 X 分别是 −0.125 m 和 +0.125 m。
-
-```yaml
-gap_m: 0.20
-center_distance_m: null
-```
-
-**示例三，向外各偏 15°。** 假设旋转后重新量得中心距 100 mm。实际装配时用自己的实测值替换 0.10。向内旋转则相应改变偏角符号。
-
-```yaml
-yaw_a_deg: -15.0
-yaw_b_deg: 15.0
-center_distance_m: 0.10
-```
-
-**示例四，实测中心距覆盖。** 名义值仍为 90 mm，若夹具测得 110 mm，应以实测值为准。预期 `source` 为 `measured`，两个 X 分别为 −0.055 m 和 +0.055 m。
-
-```yaml
-gap_m: 0.04
-center_distance_m: 0.11
-```
-
-### 核实当前参数
-
-本次审查时树莓派配置与示例一不同。板长各 50 mm，净间距 **400 mm**，偏角 A −31°、B +31°，`center_distance_m` 为空，四项修正为零。软件给出的名义中心距为 450 mm，X 为 ±0.225 m。该数值来自公式，不能当作旋转后实际量过的距离。
-
-1. 确认编辑的是启动时使用的完整 YAML。`RADARSENSE_CONFIG` 指向的文件优先于工程根目录的 `config.yaml`。
-2. 保存，结束实验，按[启停步骤](#首次安装与部署)重启后端。前端不需要重新打包。只刷新浏览器无法让已运行的 Python 进程重新读取配置。
-3. PC 浏览器打开 `/api/geometry`，对照 `enabled`、`source`、`center_distance_m` 和 `radars.A`、`radars.B` 内的 `x_m`、`y_m`、`yaw_deg`。`computed` 表示按公式计算。刷新 Live 查看中心距。回放仍使用旧实验快照。
-4. 让单人站在中线附近并移动，比较两侧测量。板中心只是近似原点，时间差、噪声、安装误差都会造成偏差。名义扇区交集无法替代物理标定。
-
-## 实时监测页面
-
-打开 `/`，选顶部“实时监测”和右上角 Live。先核对底栏频率和相机状态，再观察点位。
-
-| 操作位置 | 怎么看、怎么用 |
-|---|---|
-| 双雷达分布 | 下拉选“双雷达”。启用几何时，共用系统坐标。绿色实心点是 A，琥珀色空心环是 B，浅薄荷色为两个名义扇区的交集。引导线只移动标签 |
-| 单雷达 | 选“雷达 A”或“雷达 B”只看该路，图和表都切到模块自身局部坐标。局部视图用对应颜色实心点。几何未启用时双路分别展示局部扇形 |
-| 轨迹 | 开关控制短轨迹，最多约 2.5 秒。目标消失、跳变、断线会断开。扇区按局部 6 m、±60° 显示，越界测量不吸附到边缘 |
-| 目标数据 | 点图中的目标或点表格行，另一处同步高亮。悬停查看来源、槽位、局部值和可用的全局值。目标多时在表内滚动 |
-| 距离与角度 | 双路统一图相对系统原点，单路相对模块。单位 m 和度。全局原点处方位无定义，显示横线 |
-| 径向速度 | m/s，保留各自雷达的有符号读数。横移时即使人还在走，径向分量也可能很小。靠近与远离可用现场实验确认符号 |
-| 实时画面 | 右上显示相机状态及采集帧率。画面时间来自浏览器时钟。点击全屏图标放大，按 Esc 返回。离线时查看提示 |
-| 手动抓拍 | 相机可用时点击，成功提示出现后点“查看照片”。保存原画面 JPEG，不带网页叠加时间。要在分析页找到照片，须在记录期间抓拍 |
-| 开始与停止 | 点击“开始记录”，确认出现“记录中”和时长。完成后点击“停止记录”，等待“实验已保存”。刷新、离开页面或切换到 Replay 不会代替停止操作 |
-| 底栏 | 检查 A/B 频率、相机及云台状态。离线、异常、未启用分别排查硬件、错误和配置。云台与自动联动当前不可用 |
-
-**A1、A2、B1、B2 表示雷达来源与本帧槽位。** 一个槽位以后可能被另一个目标占用。同一人位于重叠区时可能出现两个测量点。不能用点数统计人数，也不能用短轨迹认定持续身份。设备在线且收到空帧时显示“当前未检测到目标”。
-
-## 实验分析页面
-
-1. 点击“实验分析”或访问 `/analytics`。左上从新到旧选择实验，以日期、时间和状态确认会话。悬停选择器可以看到完整 ID。若是“记录中”，当前页只反映加载时的快照，停止记录后刷新。
-2. 查看实验时长、雷达 A 有效帧数、雷达 B 有效帧数和抓拍数量。有效帧包含无目标帧。抓拍数量表示该实验关联的照片数，不表示抓拍准确率。
-3. 使用图表标题下拉切换“距离变化”“速度变化”“角度变化”“二维轨迹”。前三项分别是局部距离、原始径向速度、局部方位角。横轴为相对实验起点的秒数。二维轨迹在有有效几何快照时使用全局 X、Y，单位均为 m。
-4. 按来源和槽位筛选，例如雷达 B、槽位 1。悬停检查数值，用图例显隐系列。时间曲线可在图内缩放。断点可能表示空槽、时间间隔或跳变，不要按连续轨迹补读。
-5. 在“抓拍记录”选择行或点“查看”。右侧“抓拍复核”显示照片、时间、触发方式和分辨率，可用“上一张”“下一张”或全屏。曲线上的时间提示只说明时间接近，无法证明照片中某人对应某槽位。
-6. 点“导出 CSV”下载所选实验的逐帧数据。建议记录结束后再导出。只导出 CSV 不会带走照片或完整配置。
-
-## 历史回放
-
-在分析页选实验后点击“进入回放”，或在“实时监测”右上选择 Replay，再从底栏选择实验。确认上方写着“历史抓拍”。
-
-| 控件 | 行为 |
-|---|---|
-| 回到起点、播放、暂停 | 从实验开始时间计时，按实际帧间隔推进。可暂停对照表格 |
-| 单帧前进 | 跳到下一条时间更晚的记录，可能来自另一块雷达 |
-| 进度条 | 拖动后暂停并重建附近轨迹。当前时间与总时长按分、秒显示 |
-| 倍速与循环 | 可选 0.5×、1×、2×、4×，启用循环后抵达末尾返回开头 |
-| 历史抓拍 | 仅显示本实验内时间不晚于当前游标的最近一张照片。首张之前或未抓拍时会提示暂无记录。照片停留是正常的 |
-| 返回实时 | 选“实时监测”再点 Live。回放中没有实时抓拍或开始、停止记录按钮 |
-
-没有保存连续录像。旧实验没有几何快照时显示“缺少历史标定参数 · 局部坐标”，不会按今天的间距重算。页面每次读取 500 帧，最多载入前 30,000 帧。截断时可见时长、计数、照片也仅覆盖已加载部分，请导出完整 CSV 或备份原始目录。
-
-## 实验数据管理
-
-默认相对于工程根目录保存，实际位置由 `storage.directory` 决定。一次实验一个 ID，照片通过元数据中的 `session_id` 关联。
-
-```text
-data/
-├── sessions/<实验ID>/
-│   ├── metadata.json    状态、时间、帧数、几何快照
-│   ├── frames.jsonl     每行一帧，保留来源、时间、原始帧和目标数组
-│   └── events.jsonl     开始、抓拍、停止等事件
-└── captures/
-    ├── <抓拍ID>.jpg    照片
-    └── <抓拍ID>.json   关联实验、时间、文件名、尺寸及触发方式
-```
-
-未开始记录时，实时雷达帧不会持续落盘。单独手动抓拍仍会保存，`session_id` 为空，不会自动归入下一次实验。请成对保留照片和 JSON。
-
-| 实验状态 | 说明 |
-|---|---|
-| `recording` | 正在写入。运行时以网页或记录状态接口为准，磁盘元数据可能仍为开始时的帧数 |
-| `finished` | 正常停止，已写结束信息 |
-| `interrupted` | 启动时发现上次未正常结束，程序尝试按完整行重计。可能没有结束时间 |
-| `error` | 写盘、关闭或事件保存发生异常。检查记录状态的 error 与剩余空间。严重写入错误也可能使磁盘元数据停留在旧状态 |
-
-CSV 一行一帧，列为 `radar_id`、`frame_id`、`timestamp_ns`、`relative_time_ms`、`raw_frame`、`target_count`、`targets`。最后一列是带引号转义的 JSON 数组。用电子表格导入时将纳秒列设为文本，避免丢失末位。`relative_time_ms` 相对本次后端存储对象启动，分析不同实验请以元数据开始时间重新归零。
-
-**备份**。先停止记录，避免备份期间抓拍。树莓派根目录执行，若改了存储路径请相应替换。确认剩余空间足以容纳压缩包。将包复制到受控的另一台设备，避免连同代码公开。
-
-```bash
-cd "$HOME/RadarSense"
-df -h .
-du -sh data data/sessions data/captures
-umask 077
-ARCHIVE="$HOME/radarsense-data-$(date +%Y%m%d-%H%M%S).tar.gz"
-tar -czf "$ARCHIVE" data
-tar -tzf "$ARCHIVE" | head
-sha256sum "$ARCHIVE"
-```
-
-**迁移**。在目标机核对哈希，检查归档清单。在新建的空目录中解压自己可信的备份，保留整个目录层次和 ID。停止目标服务后，可将本机专用配置的 `storage.directory` 指向解压所得 data 的绝对路径，重启并检查实验列表、帧和照片。不要覆盖已有目录。若要合并两份数据，应先排查 ID 冲突并分别保留原件。
-
-断电后先保留原始副本。末尾未换行的帧会被读取器跳过，不能保证恢复所有内容。发现损坏行、零字节文件或残留 `.part` 时，不要在原件上尝试修复。
-
-## 标准功能验收与答辩演示
-
-提前完成安装和接线，选择有活动空间且允许拍摄的场地。PC 准备监测页和状态页。演示开始前确认没有其他同学正在记录。
-
-| 时间 | 操作 | 预期现象 |
+1. **雷达 A/B**：逐个插拔两个 USB-TTL，找出各自稳定的 `/dev/serial/by-path/...` 或 by-id；A=左、B=右，写入 `config.yaml` 的 `radars[0].port`/`radars[1].port`，保持 `baudrate: 256000`。不要填错左右，不要使用会变化的 `/dev/ttyUSB0` 猜。
+2. **摄像头 H65**：把 `/dev/v4l/by-id/usb-...` 实际链接写入 `camera.device`；保持/核对 `width:1280,height:720,fps:25,format:MJPG`。`/api/camera/status` 应 `connected`、frames 增长、resolution/fps 为驱动实际协商值；浏览器能看到视频、`POST /api/camera/capture` 能抓拍并用 `/api/captures/<id>` 读回。
+3. **云台 MCU**：保持 `gimbal.enabled: true`、`port: auto`。`GET /api/gimbal/ports` 会列出 USB 串口候选，并排除两路已配置雷达端口；若只剩一个物理 USB 串口自动选中；如果多个候选返回 `ambiguous`，用 `gimbal.port_hints: ["STM32"]`（按真实厂商/型号/序列号字符串）或 `gimbal.port: /dev/serial/by-id/...` 明确指定。检测只读元数据，不会向雷达发测试帧。`GET /api/gimbal/status` 的 `state=connected`、`port` 正确后，才尝试 `/api/gimbal/aim`。
+4. **首次真实舵机**：先不装摆臂、限流供电；确认 MCU 实现协议（115200 8N1、CRC16、PAN_SET/STOP/ACK、TTL 看门狗）。先测试 `POST /api/gimbal/stop`、小角度 `aim`、限速/中位/机械限位，再扩大范围。仓库不含 MCU 固件。
+
+## 5. 安装几何基准（当前名义值，未实物验证）
+
+当前 `config.yaml` 采用 MATLAB v4.2 `recommended_layout` 的名义基准：坐标全局 X 向右、Y 向前，0°=+Y，右偏为正；封装 44×15 mm（长边沿前向），**探测原点为封装前端面中心**（由中心沿 yaw 前向偏移 22 mm）。中心（封装几何中心）A=(-212.5, 6.25) mm、B=(+212.5, 6.25) mm；yaw A=+31.25°、B=−31.25°（相向偏转）；中心距 425 mm，MATLAB 推荐矩形间隙记录值 389.350298581 mm；偏移 X 均 0，Y 均 +6.25 mm。
+
+- 该基准**只是软件名义配置**；实物必须量中心距、yaw、原点偏差后更新 `geometry.center_distance_m/yaw_*_deg/offset_*`，不能用配置值替代卷尺测量。
+- 与旧文档的 50 mm 板/0.40 m gap/±31°外展不同：现在已改为 44×15 mm、0.425 m 中心距、+31.25°/−31.25° 内聚。`gap_m` 在有 `center_distance_m` 时只作记录，不再用旧横向公式推算中心距。
+- `/api/geometry` 的 `radars.A.x_m/y_m` 是实际投影用**前端面原点**，`center_x_m/center_y_m` 是封装中心，二者相差约22 mm；`reference: matlab-v4.2-recommended`、`origin_mode: front_center`。旧 `origin_mode: center` 仍兼容历史/其他配置，但当前正式配置不用旧值。
+- 软件前端扇区图按前端面原点和 yaw 绘制；如果现场测量后发现 yaw/中心/原点偏差，请按标定文档修正后重启；历史实验保留旧几何快照，不会用新参数重算。
+
+## 6. 页面与数据使用
+
+- `/` 实时监测：A/B 单雷达/统一视图、目标表（局部/全局坐标、距离、角度、径向速度）、H65 预览、开始/停止记录、手动抓拍。底栏显示 A/B 频率、相机及云台状态：`在线`仅当对应后端状态 `connected`；`离线/未启用/异常`分别排查硬件连接、配置开关、错误详情。
+- `/analytics`：按实验看距离/速度/角度曲线、二维轨迹、照片复核与 CSV 导出；Replay 可拖动/单步/倍速/循环；回放不会向云台或设备发写指令（按原设计）。页面最多载入前 30,000 帧，完整数据用 CSV/原始文件；没有连续录像，只有抓拍。
+- `/api/recording/start`、`/stop` 控制记录；当前只有一组记录，重复启停按 409 失败。`data/sessions/<id>/` 保存 `metadata.json`、`frames.jsonl`、`events.jsonl`；抓拍在 `data/captures/`。原始数据是标定的依据，标定/调参前先备份，勿覆盖。
+- `/docs` 可查看 OpenAPI（新接口也在其中）；项目没有登录/权限管理，实验数据/照片/云台控制对同网段可见，注意可信网络和隐私。
+
+## 7. 云台状态与手动控制
+
+- 云台已启用（`gimbal.enabled: true`），但只有检测到真实 USB 串口并成功打开才 `connected`。无硬件时自动检测为 `none`，状态 `disconnected`；这是正常离线。`GET /api/gimbal/status` 看 `port/error/detection/last_ack/serial_open_trace/last_disconnect_reason`。
+- **掉线显示修复**：物理拔掉/路径消失（如 `/dev/serial/by-id/...` 被移除、tty 被重新枚举成不同设备）后，后端仍在运行的云台线程会在下一次健康检查（约一个控制周期）发现路径/fd/设备身份不一致，状态立即降为 `disconnected` 并关闭旧 fd；前端每 2 s 轮询 `/api/status`，因此会从“在线”变为“离线”。重新插上后按 `detect_interval_s` 重试并自动选择（或显式端口重新打开）。若状态 `error` 表示 ACK 超时/协议错误/打开失败等，详情见 `error`。`last_disconnect_reason` 保留最近掉线原因（如 `serial path is gone` / `device disappeared` / `changed or re-enumerated`）。
+- 手动控制（只在可信网络使用）：
+  ```bash
+  BASE=http://192.168.137.191:8100
+  curl -fsS "$BASE/api/gimbal/status"
+  curl -fsS -X POST "$BASE/api/gimbal/aim" -H 'Content-Type: application/json' \
+    -d '{"bearing_deg": 30, "hold_ms": 1500}'
+  curl -fsS -X POST "$BASE/api/gimbal/stop"
+  ```
+  `bearing_deg` 为全局 +Y 基准的方位，右正左负，内部限幅 ±135°；`hold_ms` 省略默认 `target_timeout_ms=1000`（50..600000）。`aim` 只登记租约，后台按 `control_hz=10` 限速发 PAN_SET；租约过期不再发命令，真实 MCU 必须靠 TTL=350 ms 回中/失效保护（Loopback 虚拟 MCU 不模拟真实 TTL/PWM）。`stop` 清目标并请求 STOP，最多等待约2 s 返回最新状态。无硬件/无可用端口时 `aim` 返回 503，禁用时 409，参数问题 422。
+- 舵机角度方向/行程/限位未标定时不要用大角度；先看部署标定文档的 PWM 端点、中位、方向、回差、限速、TTL 验收项。当前跟踪器不自动发云台指令。
+
+## 8. 目标跟踪使用（B / D）
+
+- 默认 `tracking.enabled: true`、`tracking.algorithm: B`（未标定时稳妥基线）。只有 `geometry.enabled` 且两路有全局坐标目标、雷达 `connected` 且帧年龄≤0.5 s 时才会产生观测；无雷达时显示 `state=running` 但 `latest.status=lost`、observations=0。
+- 查看状态：`curl -fsS http://127.0.0.1:8100/api/tracking/status`（简表见下）；`latest` 为最近一次 `TrackResult`。
+  ```bash
+  curl -fsS http://127.0.0.1:8100/api/tracking/status | python3 -m json.tool | less
+  # 运行时切换（不写回配置，重启回到配置值；切换会重置航迹）
+  curl -fsS -X POST http://127.0.0.1:8100/api/tracking/algorithm \
+    -H 'Content-Type: application/json' -d '{"algorithm":"D"}'
+  curl -fsS -X POST http://127.0.0.1:8100/api/tracking/algorithm \
+    -H 'Content-Type: application/json' -d '{"algorithm":"B"}'
+  curl -fsS -X POST http://127.0.0.1:8100/api/tracking/reset
+  ```
+- `GET /api/tracking/status` 关键字段：`algorithm`（当前选择）、`available_algorithms`（内置 B、D）、`state`（disabled/unavailable/waiting/running/error）、`observations/frames_seen/steps`、`effective_engine`（B/D/B_fallback）、`fallback_steps`、`latest.details.engine/fallback_reason/speed_measurements_used/rejected`、`latest.x_m/y_m/vx_m_s/vy_m_s/predicted_x_m/predicted_y_m/position_std_m`。
+- D 的设计是“位置量测主、径向速度辅助 EKF”：速度缺失/非法/过近/超量程/新息超门限/数值异常时该速度被跳过，若整帧无速度成功则回退到 B 后验；`radial_speed.enabled: false` 时 D 每步等同 B。`settings`/`parameters` 可在 status 查看当前方差/门限。**当前 measurement_std_m 0.055、radial_speed.measurement_std_m_s 0.10 等只是 MATLAB/保守占位值，须实物标定**；D 的精度/鲁棒性未在真实数据验证，先用 B 采集数据再对比切换。
+- 跟踪目前为单主目标，`latest` 只是最后状态，不存储每帧航迹历史；不自动控制云台、不改变原 `/api/radar/latest`/WS 帧格式或实验 CSV。
+
+## 9. 常见问题排查
+
+| 现象 | 先查 | 处理 |
 |---|---|---|
-| 0:00–0:25 | 查端口和健康接口。未运行时在树莓派执行 `bash start.sh` | 获得 PID，首页打开 |
-| 0:25–0:50 | 检查 A、B、相机状态，分别看单雷达 | 已连接，帧计数增加，相机有实时画面 |
-| 0:50–1:15 | 一人沿中线靠近再远离 | 观察距离先减后增，记录速度符号变化 |
-| 1:15–1:40 | 保持前向距离大致不变，左右横移 | X 和角度随位置变化，径向速度可能较小 |
-| 1:40–2:00 | 选双雷达，打开轨迹，在重叠区移动 | 可比较两路独立读数；解释两点不必重合 |
-| 2:00–2:20 | 点“开始记录”，重复移动 | 显示记录时长和停止按钮 |
-| 2:20–2:45 | 在两个位置分别手动抓拍，等待各次成功提示 | 可打开照片，后续有两个复核时间点 |
-| 2:45–3:00 | 点“停止记录” | 提示已保存，底栏恢复 |
-| 3:00–3:50 | 选择刚才的实验，切换距离曲线、二维轨迹和照片 | 两路帧数可查，照片与时间联动 |
-| 3:50–4:35 | 进入回放，拖动、单步、倍速播放 | 游标移动，首张抓拍后才显示历史照片 |
-| 4:35–5:00 | 返回分析，导出 CSV，检查表头和来源列 | 浏览器下载文件，可按 A、B 分组分析 |
+| 打不开页面/连接拒绝 | `curl http://127.0.0.1:8100/api/health`、`ss -ltnp \| grep 8100`、服务日志 | 确认 `bash start.sh` 在运行且只有一个进程；若手动指定旧 IP，改为 `0.0.0.0` 或当前有线地址；查端口占用 |
+| 页面显示雷达离线 | `/api/status` 的 `radars.A/B.error`、`/dev/serial/by-path` 是否存在 | 对照标定文档接好 USB-TTL/供电；更新 `radars[*].port` 为当前 by-path；检查 `dialout` 权限/线缆/USB口 |
+| 相机离线/503 | `/api/camera/status`、`/dev/v4l/by-id` | 更正 `camera.device`；确认不是 rpi 编解码节点；检查 `video` 组/线缆；相机新鲜度超时/抓拍失败为设计行为 |
+| 云台一直离线 | `GET /api/gimbal/ports` 的 status/details、`GET /api/gimbal/status` 的 error | 无候选查 USB/驱动；`ambiguous` 配 `port_hints`/显式 `gimbal.port`；雷达端口被排除项是否准确；看 `handshake_warning/serial_open_trace` |
+| 云台刚还在线、拔掉后仍在线 | 升级到含掉线修复的版本；`/proc/<pid>/fd` 不应长期持有 `(deleted)` tty | 本版后台健康检查会在下一控制周期标 `disconnected` 并关闭旧 fd；前端最多再等一次2 s轮询。如仍在线查看是否运行旧进程，需要重启服务加载新代码 |
+| 云台状态 error/ACK timeout | `last_ack/ack_timeouts/protocol_errors/last_command` | 检查 MCU 固件 CRC/波特率/回显角度/接线/地；先 `loopback` 验证 Python 协议，再查真实 MCU |
+| 跟踪一直 lost/observations=0 | `/api/tracking/status` 的 state/last_error、`/api/status` 雷达是否 connected、geometry 是否 enabled、帧年龄/geometry 全局字段 | 先恢复雷达与几何；确认 `tracking.enabled`/geometry 开启，查看 `max_frame_age_s`；无目标/空帧属正常 lost/coasting；D 若 B_fallback 看 fallback_reason |
+| 前端页面显示旧内容/无新接口 | 是否重新 `npm run build`，后端是否重启；浏览器强制刷新 | 新接口以 `/api/...` 与 `/docs` 为准，当前 UI 只显示云台状态，尚无跟踪轨迹/切换按钮（用 API/curl） |
+| 配置改了不生效 | 是否重启服务；是否设置 `RADARSENSE_CONFIG` 指向别处 | 正式配置文件默认 `config.yaml`；修改后重启，区分历史快照 |
 
-## 常见问题排查
+## 10. 验收/记录建议
 
-先查状态和接线，再考虑停止服务。下表中的命令默认在树莓派执行。保留错误原文及发生时间，提交故障信息前去除照片、账号和私有地址。
-
-| 现象 | 先检查 | 后续处理 |
-|---|---|---|
-| 浏览器无法访问 | PC 访问 `/api/health`，树莓派查 `ip -br addr`、`ss -ltnp` | 核对网线、监听地址、端口。健康正常而首页 404 时检查 dist |
-| SSH 登录失败 | PC 核对有线网段、主机地址、用户名和 SSH 提示 | 区分超时、拒绝连接、认证失败。指纹改变先经设备所有者核实，不跳过校验 |
-| 找不到雷达 | `lsusb`、`ls -l /dev/serial/by-path/`、`groups` | 确认供电、数据线、串口组与 enabled。换口后更新路径 |
-| 左右颠倒 | 沿线追踪到两个物理端口，核对 A/B 单路显示 | 在本机配置中纠正两个 port，按正常流程重启 |
-| 在线但无目标 | 看 `/api/radar/latest` 的 target_count、帧号及状态年龄 | 让一人在有效方向移动。空帧、超出显示范围和断线分别处理 |
-| 串口占用 | 看 `/api/radar/status` 的 error，若已安装可运行 `fuser /dev/ttyUSB*` | 核对占用者和重复路径，由所有者正常关闭冲突程序 |
-| 相机无画面 | 看 `/api/camera/status`、by-id 和 video 组 | 确认采集节点、USB 连接、相机是否被其他程序占用 |
-| 帧率低于配置 | 对比实际 fps、分辨率、设备支持的格式与供电标志 | 配置值是请求值。复核带宽、光照、供电，停服后再调整支持的组合 |
-| 两点不重合 | 查 `/api/geometry`、实际中心距、安装角和时间差 | 确认正负方向及测量基准，不能凭目测合并 |
-| 修改配置未生效 | 对比当前运行参数、配置路径和启动终端的环境变量 | 核对米与毫米、优先级、是否处于回放。保存后重启后端 |
-| 记录失败 | 查 `/api/recording/status`、`ls -ld . data`、`df -h .` | 409 先确认是否已在记录。检查目录权限和磁盘错误，避免反复提交 |
-| 空间不足 | `df -h .`、`df -i .`、`du -sh data` | 先停止记录、备份并验证。由数据所有者决定归档清理范围 |
-| 前端白屏 | 看浏览器网络面板和控制台，检查 HTML 引用的 JS、CSS 是否返回成功 | 强制刷新。确认完整版本文件和资源名匹配 |
-| 断电后静态资源损坏 | `find frontend/dist -type f -empty`，对照可信构建哈希 | 备份现场，在独立目录重建或恢复完整同版 dist。校验、同步落盘后按流程重启，勿覆盖 data |
-| 重启后服务未启动 | 查 `ss -ltnp`、启动终端或自选日志 | 脚本不设自启。确认设备路径和有线 IP 后手动启动一份服务 |
-
-[返回项目首页](./README.md) · [查看接口与实现](./DEVELOPMENT.md)
+1. 先完成 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md) 的静态位置/速度标定和云台标定，不要跳过。
+2. 记录每次配置/固件/几何/算法版本、日期、采数据点、样本数、误差统计和原始数据路径；改动几何/标定后旧实验仍按当时快照保留。
+3. 最终验收按部署文档第7节清单逐项打勾；未验证项保持 `B` 跟踪并只手动 `aim`，不要把自动联动/多目标/真实精度当作已交付。

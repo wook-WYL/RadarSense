@@ -128,6 +128,7 @@ ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
 | 限速/阶跃 | 从0°给+60°目标，记录实际行程随时间/ACK applied角度；检查每步≤18°（`max_rate_deg_s=180, control_hz=10`）且机械不剧烈冲击 | 实际最大角速度、稳定时间、超调/振荡；必要时减小 `max_rate_deg_s`（MCU 与上位机都应限速） |
 | TTL/失效保护 | 安全范围内发一次目标（`hold_ms` 短于持续发送），停止调用 `/api/gimbal/aim` 等租约过期，不再有 PAN_SET；确认 MCU 在 TTL=350 ms 后按约定回中/释放并置 link lost；发送 STOP 后确认禁用，下一次 enable PAN_SET 才恢复 | 实测 TTL 延迟/行为；若不符合必须修 MCU 固件再允许自动联动；注意当前 Python VirtualServo 不模拟 TTL 计时，实物 TTL 只能硬件验证 |
 | ACK/通信质量 | `/api/gimbal/status` 记录 frames_sent、acks_ok、ack_timeouts、protocol_errors、last_ack.latency_ms/attempt；连续跑≥5–10 min | 目标 ACK成功率100%、超时0/极少、延迟记录；若 timeout/CRC 错需查接线/地/波特率/固件，不盲目增大 retries；协议错误计入 `protocol_errors` |
+| 物理掉线/重插 | 在空闲和手动 aim 两种状态拔掉 MCU USB：前端应在一次2 s状态轮询内由“在线”变“离线”，`/api/gimbal/status` 为 `disconnected`、`port=null`、`last_disconnect_reason` 记录路径消失；重新插上后在 `detect_interval_s` 内自动重新识别/连接（或显式 port 重开）。确认旧 fd 不再被持有（`/proc/<pid>/fd` 无 `(deleted)` tty） | 记录掉线/恢复延迟、重插后的新 by-id；若显示仍在线/一直错误，记录 `state/error/port/last_disconnect_reason/serial_open_trace`。Linux 热拔插回归已由 PTY 路径消失测试覆盖，真实 USB 行为仍须现场验证 |
 | 云台—相机—雷达联合 | 手动 aim 扫 −60°..+60°安全范围，在固定距离看画面目标位置与雷达方位一致性；用已知方位参考物记录 sys angle -> camera pixel -> radar angle | 联合偏差表；用于后续自动瞄准的轴心/零位校正。手动阶段不要开启无人监控自动控制 |
 
 ## 6. 标定后需要写入配置/固件的参数清单

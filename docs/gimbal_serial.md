@@ -74,6 +74,8 @@ gimbal:
 
 当前实物未接，`gimbal.enabled: true` 时服务启动不会报错：自动检测得不到候选，状态为 `disconnected`，错误原因写入 `/api/gimbal/status`；串口插入后会按 `detect_interval_s` 重试检测并自动连接。`port` 为非 `auto` 的显式路径时不进行自动选择。`loopback: true` 只用于无硬件仿真/测试。
 
+**物理掉线检测（bug 修复）**：Linux 上 USB 串口被拔掉后，进程仍可能持有指向 `(deleted)` tty 的旧 fd，旧实现只在下次写失败/ACK 超时才发现，空闲时会一直显示 `connected`。现在 `SerialTransport` 在 `open` 时记录真实设备路径与节点身份 `(st_dev, st_ino, st_rdev)`；每个控制周期（默认约 100 ms）执行 `check_health()`：配置路径仍存在 → fd 仍有效 → 节点身份未被替换（重新枚举）→ `port.in_waiting` ioctl 不报 EIO/ENXIO。任一失败即 `_drop_transport` 关闭旧 fd、清空 `port`、`state` 置 `disconnected`、写入 `error/last_disconnect_reason`，并立即安排重新自动检测；写/读 IO 异常也会走同一路径，不会杀死服务线程。前端 `useLive` 每 2 s 轮询 `/api/status`，因此底栏会由“在线”变为“离线”。`state=error` 则代表 ACK 超时/协议错等链路仍打开但控制异常。
+
 ## 4. 下位机串口自动识别
 
 MATLAB v4.1 在 Windows 用 `serialportlist`+SERIALCOMM+PnP FriendlyName 排序，避免盲取 COM1。树莓派是 Linux，没有 COM/PnP，因此 `backend/serial_detect.py` 改为：
@@ -93,7 +95,7 @@ MATLAB v4.1 在 Windows 用 `serialportlist`+SERIALCOMM+PnP FriendlyName 排序�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/gimbal/status` | 完整状态：state/port/mode/error、last_command（seq、angle_cdeg、pwm_us、rate_limited、saturated）、last_ack（ok/status/applied_angle_cdeg/latency_ms/attempt）、frames_sent、acks_ok、ack_timeouts、protocol_errors、travel_deg、target_bearing_deg/target_age_s、detection 摘要、serial_open_trace、handshake_warning |
+| GET | `/api/gimbal/status` | 完整状态：state/port/mode/error、last_command（seq、angle_cdeg、pwm_us、rate_limited、saturated）、last_ack（ok/status/applied_angle_cdeg/latency_ms/attempt）、frames_sent、acks_ok、ack_timeouts、protocol_errors、travel_deg、target_bearing_deg/target_age_s、detection 摘要、serial_open_trace、handshake_warning、last_disconnect_reason |
 | GET | `/api/gimbal/ports` | 本次自动识别/排序的完整候选明细（只读，不打开端口） |
 | POST | `/api/gimbal/aim` | JSON：`{"bearing_deg": 90.0, "hold_ms": 1500}`；`bearing_deg` 为全局前向 0°、右正左负；`hold_ms` 可省略（默认 `target_timeout_ms`，50..600000）。服务按 control_hz 持续发送带 TTL 的 PAN_SET，到期无新目标则不再发送（由 MCU TTL 看门狗负责中位/失效保护；Python 虚拟伺服不模拟 TTL 计时）。返回状态；gimbal 禁用 409、参数错误 422、无可用串口 503 |
 | POST | `/api/gimbal/stop` | 立即清目标并请求 STOP；服务线程发送/等待 ACK（最多约 2 s）后返回最新状态；MCU 需下一次显式 `enable=1` 的 PAN_SET 才重新使能 |
@@ -113,8 +115,9 @@ curl -fsS -X POST "$BASE/api/gimbal/stop"
 
 ## 6. 无硬件验证与边界
 
-- `python -m unittest discover -s tests -v`：21 项通过。覆盖 CRC/固定字节向量、坏 CRC/长度/reserved 拒绝、分片+垃圾 ACK 解析、舵机限幅/限速/PWM、VirtualServo、Linux 检测排序/排除/多候选歧义/hint、几何 MATLAB 基线、回环服务完整 aim→PAN_SET→ACK→限速→STOP→重新使能。
-- `tests/test_gimbal_pty.py`：真实 pyserial 打开 Linux PTY，另一端以 `VirtualServo` 回 ACK；验证了真实的 8N1 串口读写路径、seq/角度回显、STOP。DTR/RTS 在 PTY 上可能不生效，只记录警告。
+- `python -m unittest discover -s tests -v`：当前 **35 项通过**（含几何、云台、串口、掉线、B/D 跟踪）。覆盖 CRC/固定字节向量、坏 CRC/长度/reserved 拒绝、分片+垃圾 ACK 解析、舵机限幅/限速/PWM、VirtualServo、Linux 检测排序/排除/多候选歧义/hint、几何 MATLAB 基线、回环服务完整 aim→PAN_SET→ACK→限速→STOP→重新使能。
+- `tests/test_gimbal_pty.py`：真实 pyserial 打开 Linux PTY，另一端以 `VirtualServo` 回 ACK；验证了真实的 8N1 串口读写路径、seq/角度回显、STOP。DTR/RTS 在 PTY 上可能不生效，只记录警告。`GimbalHotUnplugTests` 模拟 by-id/设备路径消失：空闲且不发任何指令时约一个控制周期内必须 `connected`→`disconnected`、`port=null`、`last_disconnect_reason` 记录 `gone`，并有完整回归断言。
+- 现场复现记录：修复前后端 PID fd21 指向 `/dev/ttyUSB2 (deleted)`、`/dev/ttyUSB*` 与 `/dev/serial/by-id` 已不存在，但 `/api/gimbal/status` 仍 `state=connected,error=null,frames_sent=0`；修复后重启在无设备状态为 `disconnected`，并用上述 PTY 路径消失测试覆盖同一 stale-fd 场景。
 - 临时配置 `gimbal.loopback: true` 启动真实 FastAPI 服务（端口 8103）：`POST /api/gimbal/aim {"bearing_deg":90,"hold_ms":1500}` 后 0.55 s 内发送 6 帧、6 个 ACK、0 超时、0 协议错，行程由 135° 平滑到 225°，seq 连续；`POST /api/gimbal/stop` 收到 STOP ACK（acked_type=2，ok=true），非法 bearing/missing 字段返回 422。
-- 当前树莓派 `lsusb` 只有 root hub，`/dev/ttyUSB*`、`/dev/ttyACM*` 不存在；真实配置启动后 `/api/gimbal/status` 为 `disconnected`、`/api/gimbal/ports` 为 `none`，没有伪造在线。
+- 无设备时（当前 `/dev/ttyUSB*`、`/dev/ttyACM*`、`/dev/serial/by-id` 不存在）真实配置启动后 `/api/gimbal/status` 为 `disconnected`、`/api/gimbal/ports` 为 `none`，没有伪造在线。实际热插拔后自动重连/重枚举仍需按部署文档在实物上复测。
 - **尚未验证**：真实下位机固件是否严格实现 MATLAB 协议、真实 ACK 时延/丢帧/TTL 回中/PWM/机械限位；CH340/CP210x 等实际 `ID_MODEL`/串口名，需接硬件后运行 `/api/gimbal/ports` 核对并按需填 `port_hints`。真实云台运动测试不属于本轮（实物未安装）。
