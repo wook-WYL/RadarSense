@@ -1,0 +1,486 @@
+import { useEffect, useState, useRef } from "react";
+import {
+  Camera,
+  Maximize,
+  Pause,
+  Play,
+  StepForward,
+  SkipBack,
+  Repeat,
+  VideoOff,
+} from "lucide-react";
+import * as api from "./api";
+import { Selector } from "./App";
+import Radar from "./Radar";
+import {
+  ids,
+  type Device,
+  type Frame,
+  type Selection,
+  type Experiment,
+  type Status,
+  type Player,
+  type Photo,
+} from "./types";
+import {
+  samples,
+  describe,
+  windowAt,
+  stampAt,
+  duration,
+  day,
+  time,
+  offset,
+  signed,
+  upper,
+} from "./playback";
+
+export function Picture({
+  src,
+  caption,
+  empty,
+  live = false,
+}: {
+  src?: string;
+  caption?: string;
+  empty: string;
+  live?: boolean;
+}) {
+  const [failed, set] = useState(false);
+  const img = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const el = img.current;
+    return () => {
+      if (live && el) el.removeAttribute("src");
+    };
+  }, [live, src, failed]);
+
+  useEffect(() => {
+    set(false);
+  }, [src]);
+  useEffect(() => {
+    if (!failed || !live) return;
+    const timer = setTimeout(() => set(false), 2000);
+    return () => clearTimeout(timer);
+  }, [failed, live]);
+  return (
+    <div className="picture">
+      {src && !failed ? (
+        <>
+          <img
+            ref={img}
+            alt={live ? "H65 实时画面" : "历史抓拍"}
+            src={src}
+            onError={() => set(true)}
+          />
+          {caption && <time>{caption}</time>}
+          <button
+            aria-label="全屏查看"
+            onClick={(e) =>
+              document.fullscreenElement
+                ? document.exitFullscreen()
+                : e.currentTarget.parentElement?.requestFullscreen()
+            }
+          >
+            <Maximize />
+          </button>
+        </>
+      ) : (
+        <div className="empty">
+          <VideoOff />
+          {failed ? "图像加载失败" : empty}
+        </div>
+      )}
+    </div>
+  );
+}
+function useLive(active: boolean) {
+  const [state, set] = useState<Status>(),
+    [frames, update] = useState<Frame[]>([]),
+    [online, connect] = useState(false);
+  const [start, setStart] = useState<bigint>(),
+    [now, clock] = useState(Date.now());
+  const seq = useRef(0);
+  async function refresh() {
+    const id = ++seq.current;
+    try {
+      const s = await api.status();
+      if (id !== seq.current) return;
+      set(s);
+      if (s.recording.session_id) {
+        const m = await api.session(s.recording.session_id);
+        if (id === seq.current) setStart(m.start_ns);
+      } else setStart(undefined);
+    } catch {
+      if (id === seq.current) set(undefined);
+    }
+  }
+  useEffect(() => {
+    if (!active) return;
+    const buffer: Frame[] = [];
+    let last: Partial<Record<"A" | "B", number>> = {};
+    const close = api.listen(
+      (f) => {
+        const prev = buffer.findLast((x) => x.radar_id === f.radar_id);
+        if (prev && prev.frame_id >= f.frame_id) buffer.length = 0;
+        last[f.radar_id] = performance.now();
+        buffer.push(f);
+        while (
+          buffer.length > 100 ||
+          offset(f.timestamp_ns, buffer[0].timestamp_ns) > 2500
+        )
+          buffer.shift();
+        update([...buffer]);
+      },
+      (v) => {
+        connect(v);
+        if (!v) {
+          buffer.length = 0;
+          last = {};
+          update([]);
+        }
+      },
+    );
+    refresh();
+    const poll = setInterval(refresh, 2000);
+    const timer = setInterval(() => {
+      clock(Date.now());
+      const cutoff = performance.now() - 850;
+      for (const id of ids)
+        if ((last[id] ?? Infinity) < cutoff) {
+          delete last[id];
+          for (let i = buffer.length - 1; i >= 0; i--)
+            if (buffer[i].radar_id === id) buffer.splice(i, 1);
+          update([...buffer]);
+        }
+    }, 200);
+    return () => {
+      seq.current++;
+      clearInterval(poll);
+      clearInterval(timer);
+      close();
+    };
+  }, [active]);
+  return {
+    state,
+    now,
+    start,
+    refresh,
+    online,
+    frames: frames.filter(
+      (f) => state?.radars[f.radar_id]?.state === "connected",
+    ),
+  };
+}
+function Info({
+  name,
+  d,
+  id = "A",
+}: {
+  name: string;
+  d?: Device;
+  id?: string;
+}) {
+  return (
+    <span>
+      <i className={d?.state === "connected" ? id : d?.state} />
+      {name}{" "}
+      {d?.state === "connected"
+        ? name.startsWith("雷达")
+          ? d.fps.toFixed(2) + " Hz"
+          : "在线"
+        : d?.state === "disabled"
+          ? "未启用"
+          : d?.state === "error"
+            ? "异常"
+            : "离线"}
+    </span>
+  );
+}
+function Timeline({
+  exp,
+  p,
+  selection,
+}: {
+  exp?: Experiment;
+  p: Player;
+  selection: Selection;
+}) {
+  const total = exp?.duration || 0;
+  function next() {
+    if (exp) {
+      const frame = exp.frames[upper(exp.frames, stampAt(exp, p.ms))];
+      p.seek(frame ? offset(frame.timestamp_ns, exp.meta.start_ns) : total);
+    }
+  }
+  return (
+    <footer className="timeline">
+      <Selector {...selection} />
+      <span>历史数据</span>
+      <button title="回到起点" onClick={() => p.seek(0)}>
+        <SkipBack />
+      </button>
+      <button
+        className="primary"
+        disabled={!total}
+        title={p.playing ? "暂停" : "播放"}
+        onClick={() => {
+          if (p.ms >= total) p.seek(0);
+          p.play(!p.playing);
+        }}
+      >
+        {p.playing ? <Pause /> : <Play />}
+      </button>
+      <button title="单帧前进" disabled={!total} onClick={next}>
+        <StepForward />
+      </button>
+      <input
+        type="range"
+        aria-label="回放进度"
+        min={0}
+        max={total}
+        step="any"
+        disabled={!total}
+        value={p.ms}
+        onChange={(e) => p.seek(+e.target.value)}
+      />
+      <span>
+        {duration(p.ms)} / {duration(total)}
+      </span>
+      <select
+        aria-label="倍速"
+        value={p.rate}
+        onChange={(e) => p.speed(+e.target.value)}
+      >
+        {[0.5, 1, 2, 4].map((v) => (
+          <option key={v} value={v}>
+            {v}×
+          </option>
+        ))}
+      </select>
+      <button
+        title="循环播放"
+        aria-pressed={p.loop}
+        onClick={() => p.repeat(!p.loop)}
+      >
+        <Repeat />
+      </button>
+    </footer>
+  );
+}
+export default function Monitor({
+  replay,
+  exp,
+  selection,
+  player: p,
+}: {
+  replay: boolean;
+  exp?: Experiment;
+  selection: Selection;
+  player: Player;
+}) {
+  const live = useLive(!replay);
+  const [view, setView] = useState("");
+  const model = replay ? exp?.meta.geometry : live.state?.geometry;
+  const global = !view && model?.enabled;
+
+  const [selected, choose] = useState(""),
+    [busy, lock] = useState(false),
+    [notice, notify] = useState(""),
+    [photo, setPhoto] = useState<Photo>();
+  const s = live.state,
+    cam = s?.camera,
+    connected = cam?.state === "connected" && (cam.age_s ?? 10) < 1;
+  const rec = s?.recording.recording;
+  const stamp = exp ? stampAt(exp, p.ms) : 0n;
+  const historical =
+    replay && exp
+      ? exp.photos.findLast((pic) => pic.timestamp <= stamp)
+      : undefined;
+  const allItems = replay
+    ? exp
+      ? samples(windowAt(exp, p.ms), stamp)
+      : []
+    : samples(live.frames);
+  const items = allItems.filter((item) => !view || view === item.id);
+  const dateNow = BigInt(live.now) * 1000000n;
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => notify(""), 4500);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  useEffect(() => {
+    if (selected)
+      document
+        .getElementById("row" + selected)
+        ?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
+  async function post(shoot: boolean) {
+    if (replay || busy) return;
+    lock(true);
+    setPhoto(undefined);
+    notify("");
+    try {
+      if (shoot) {
+        setPhoto(await api.capture());
+        notify("抓拍成功");
+      } else {
+        const m = await api.record(!!rec);
+        notify(
+          rec
+            ? m.state === "finished"
+              ? "实验已保存"
+              : "实验保存异常，请检查存储"
+            : "实验记录已开始",
+        );
+      }
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
+  return (
+    <>
+      <main className="monitor">
+        <Radar
+          {...{ items, selected, choose, view, setView, model }}
+          legacy={!!(replay && exp && !model)}
+        />
+        <section className="camera">
+          <div className="heading">
+            <h2>{replay ? "历史抓拍" : "实时画面"}</h2>
+            {replay ? (
+              <span>{historical && time(historical.timestamp)}</span>
+            ) : (
+              <span>
+                <i className={connected ? "A" : cam?.state} />
+                H65 · {connected ? +cam.fps.toFixed(1) + " FPS" : "未连接"}
+              </span>
+            )}
+          </div>
+          {replay ? (
+            <Picture
+              src={historical && api.image(historical)}
+              empty="当前时间暂无抓拍记录"
+            />
+          ) : (
+            <Picture
+              live
+              src={connected ? api.stream : undefined}
+              caption={day(dateNow) + "  " + time(dateNow)}
+              empty="摄像头未连接"
+            />
+          )}
+        </section>
+        <section className="targets">
+          <div className="heading">
+            <h2>目标数据</h2>
+            {!replay && !live.online && <small>数据连接中断，正在重连</small>}
+          </div>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  {[
+                    "目标",
+                    global ? "全局距离" : "局部距离",
+                    global ? "全局角度" : "局部角度",
+                    "径向速度",
+                  ].map((n) => (
+                    <th key={n}>{n}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {items.map(({ target: t, key, id }) => (
+                  <tr
+                    title={describe(id, t)}
+                    id={"row" + key}
+                    key={key}
+                    aria-selected={selected === key}
+                    tabIndex={0}
+                    onClick={() => choose(key)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") choose(key);
+                    }}
+                  >
+                    <td>
+                      <i className={id} />
+                      <b>{key}</b>
+                    </td>
+                    <td>
+                      {(global ? t.global_distance_m : t.distance_m)?.toFixed(
+                        2,
+                      ) ?? "—"}{" "}
+                      m
+                    </td>
+                    <td>
+                      {global
+                        ? t.global_angle_deg == null
+                          ? "—"
+                          : signed(t.global_angle_deg, 1) + "°"
+                        : signed(t.angle_deg, 1) + "°"}
+                    </td>
+                    <td>{signed(t.speed_m_s, 2)} m/s</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!items.length && (
+              <div className="empty">
+                {replay && !exp ? "暂无实验记录" : "当前未检测到目标"}
+              </div>
+            )}
+          </div>
+        </section>
+      </main>
+      {notice && (
+        <aside role="status">
+          {notice}
+          {photo && (
+            <a href={api.image(photo)} target="_blank" rel="noreferrer">
+              查看照片
+            </a>
+          )}
+        </aside>
+      )}
+      {replay ? (
+        <Timeline exp={exp} p={p} selection={selection} />
+      ) : (
+        <footer className="controls">
+          {ids.map((id) => (
+            <Info key={id} id={id} d={s?.radars[id]} name={"雷达 " + id} />
+          ))}
+          <Info name="相机" d={cam} />
+          <Info name="云台" d={s?.gimbal} />
+          <label title="尚未接入云台控制">
+            自动联动
+            <button disabled role="switch" aria-checked="false" />
+          </label>
+          <button disabled={!connected || busy} onClick={() => post(true)}>
+            <Camera />
+            手动抓拍
+          </button>
+          <button
+            className={rec ? "record" : "primary"}
+            disabled={!s || busy}
+            onClick={() => post(false)}
+          >
+            {rec ? "停止记录" : "开始记录"}
+          </button>
+          {rec && (
+            <strong>
+              ● 记录中{" "}
+              {live.start
+                ? duration(Math.max(0, offset(dateNow, live.start)))
+                : "…"}
+            </strong>
+          )}
+          {s?.recording.error && <small>存储异常</small>}
+        </footer>
+      )}
+    </>
+  );
+}

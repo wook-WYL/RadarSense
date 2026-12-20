@@ -1,0 +1,58 @@
+server:
+  host: 192.168.77.221
+  port: 8100
+
+radars:
+  - id: A
+    enabled: true
+    port: /dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0
+    baudrate: 256000
+    x_m: 0.0
+    y_m: 0.0
+    yaw_deg: 0
+
+  - id: B
+    enabled: true
+    port: /dev/serial/by-path/platform-xhci-hcd.1-usb-0:2:1.0-port0
+    baudrate: 256000
+    x_m: 0.0
+    y_m: 0.0
+    yaw_deg: 0
+
+camera:
+  enabled: true
+  device: /dev/v4l/by-id/usb-H65_USB_CAMERA_H65_USB_CAMERA-video-index0
+  width: 1280
+  height: 720
+  fps: 25
+  format: MJPG
+  buffer_size: 4
+  jpeg_quality: 95
+
+gimbal:
+  enabled: false
+
+alarm:
+  enabled: false
+  min_distance_m: 0.5
+  max_distance_m: 5.0
+  confirm_frames: 3
+  cooldown_seconds: 3
+
+storage:
+  directory: data
+
+# 统一空间启用时，安装位姿仅由下列参数计算。
+geometry:
+  enabled: true
+  layout: horizontal
+  radar_a_length_m: 0.05
+  radar_b_length_m: 0.05
+  gap_m: 0.40
+  center_distance_m: null
+  yaw_a_deg: -31.0
+  yaw_b_deg: 31.0
+  offset_a_x_m: 0.0
+  offset_a_y_m: 0.0
+  offset_b_x_m: 0.0
+  offset_b_y_m: 0.0

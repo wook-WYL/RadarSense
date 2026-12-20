@@ -1,0 +1,239 @@
+import asyncio
+import fcntl
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from itertools import islice
+from pathlib import Path
+from typing import Annotated
+
+import uvicorn
+import yaml
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .camera import Camera
+from .geometry import geometry
+from .radar import Radar
+from .storage import Store, rows, export
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = yaml.safe_load(Path(os.getenv("RADARSENSE_CONFIG", ROOT/"config.yaml")).read_text())
+Page = Annotated[int, Query(ge=1)]
+Size = Annotated[int, Query(ge=1, le=1000)]
+
+
+def create_app(cfg):
+    model = geometry(cfg)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        nonlocal store, camera, radars
+        fd = os.open(ROOT, os.O_RDONLY)
+        started = []
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            store = Store(ROOT/cfg["storage"]["directory"], model)
+            camera = Camera(cfg["camera"])
+            radars = {}
+            paths = set()
+            for c in cfg["radars"]:
+                if c["id"] in radars:
+                    raise ValueError("duplicate radar id")
+                worker = Radar(c, store)
+                radars[c["id"]] = worker
+                if c["enabled"]:
+                    port = Path(c["port"]).resolve()
+                    if port in paths:
+                        worker.info.update(state="error", error="duplicate port")
+                        continue
+                    paths.add(port)
+                    started.append(worker)
+            if camera.cfg["enabled"]:
+                started.append(camera)
+            for w in started:
+                w.start()
+            app.state.workers = started
+            yield
+        finally:
+            for w in started:
+                w.stop_event.set()
+            for w in started:
+                if w.ident:
+                    await asyncio.to_thread(w.join, 12)
+            if store and store.current:
+                await asyncio.to_thread(store.stop)
+            os.close(fd)
+
+    store = camera = radars = None
+    app = FastAPI(title="RadarSense", lifespan=lifespan)
+    origins = cfg["server"].get("origins", [])
+    if origins:
+        if "*" in origins:
+            raise ValueError("explicit origins required")
+        app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET","POST"])
+
+    @app.exception_handler(OSError)
+    async def io_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=507 if exc.errno == 28 else 500)
+
+    @app.get("/api/geometry")
+    def installation():
+        return model
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "pid": os.getpid()}
+
+    @app.get("/api/radar/status")
+    def radar_status():
+        return {k: r.status() for k, r in radars.items()}
+
+    @app.get("/api/camera/status")
+    def camera_status():
+        return camera.status()
+
+    @app.get("/api/devices")
+    def devices():
+        return dict(radars=radar_status(), camera=camera_status(),
+                    gimbal={"state":"disabled"}, alarm={"state":"disabled"})
+
+    @app.get("/api/status")
+    def status():
+        return dict(**devices(), recording=store.status(), geometry=model)
+
+    @app.get("/api/radar/latest")
+    def latest():
+        return {k:r.latest for k,r in radars.items()}
+
+    @app.get("/api/radar/{radar_id}/latest")
+    def single(radar_id: str):
+        if radar_id not in radars:
+            raise HTTPException(404, "unknown radar")
+        return radars[radar_id].latest
+
+    @app.websocket("/ws/radar")
+    async def websocket(ws: WebSocket):
+        origin = ws.headers.get("origin")
+        if origin and origin not in origins and origin != "http://"+ws.headers.get("host",""):
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        seen = {}
+        try:
+            while True:
+                for k, r in radars.items():
+                    frame = r.latest
+                    if frame and frame["frame_id"] != seen.get(k) and r.status()["state"]=="connected":
+                        await asyncio.wait_for(ws.send_json(frame), 2)
+                        seen[k] = frame["frame_id"]
+                try:
+                    if (await asyncio.wait_for(ws.receive(), .015))["type"]=="websocket.disconnect":
+                        break
+                except TimeoutError:
+                    pass
+        except (WebSocketDisconnect, OSError, TimeoutError):
+            return
+
+    @app.get("/api/camera/stream")
+    def stream():
+        if camera.status()["state"] != "connected":
+            raise HTTPException(503, "camera unavailable")
+
+        async def images():
+            prev = None
+            while not camera.stop_event.is_set():
+                image = await asyncio.to_thread(camera.jpeg, prev)
+                if image:
+                    prev, data, _ = image
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"+data+b"\r\n"
+                else:
+                    await asyncio.sleep(.015)
+        return StreamingResponse(images(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+    @app.post("/api/camera/capture")
+    def capture():
+        image = camera.jpeg()
+        if not image:
+            raise HTTPException(503, "camera unavailable or stale")
+        return store.capture(image)
+
+    def existing(folder, key, suffix):
+        if len(key)!=32 or not key.isalnum():
+            raise HTTPException(404)
+        path = folder/(key+suffix)
+        if not path.is_file():
+            raise HTTPException(404)
+        return path
+
+    @app.get("/api/captures")
+    def captures():
+        return sorted((json.loads(p.read_text()) for p in store.captures.glob("*.json")),
+                      key=lambda x:x["timestamp"], reverse=True)
+
+    @app.get("/api/captures/{id}")
+    def photo(id: str):
+        return FileResponse(existing(store.captures,id,".jpg"),media_type="image/jpeg")
+
+    @app.get("/api/recording/status")
+    def recording():
+        return store.status()
+
+    def change(action):
+        try:
+            return action()
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.post("/api/recording/start")
+    def start():
+        return change(store.start)
+
+    @app.post("/api/recording/stop")
+    def stop():
+        return change(store.stop)
+
+    @app.get("/api/sessions/{id}")
+    def session(id: str):
+        with store.lock:
+            if id == store.current:
+                return store.meta.copy()
+        return json.loads(existing(store.sessions,id,"/metadata.json").read_text())
+
+    @app.get("/api/sessions")
+    def sessions():
+        return sorted((session(p.parent.name) for p in store.sessions.glob("*/metadata.json")),
+                      key=lambda x:x["start_ns"], reverse=True)
+
+    @app.get("/api/sessions/{id}/frames")
+    def history(id: str, page: Page=1, page_size: Size=100):
+        path = existing(store.sessions,id,"/frames.jsonl")
+        offset = (page-1)*page_size
+        items = list(islice(rows(path),offset,offset+page_size+1))
+        return dict(page=page,page_size=page_size,items=items[:page_size],has_more=len(items)>page_size)
+
+    @app.get("/api/sessions/{id}/export")
+    def download(id: str):
+        path = existing(store.sessions,id,"/frames.jsonl")
+        return StreamingResponse(export(path),media_type="text/csv",
+                                 headers={"Content-Disposition":f"attachment; filename={id}.csv"})
+    dist = ROOT/"frontend"/"dist"
+    if (dist/"index.html").is_file():
+        app.mount("/assets", StaticFiles(directory=dist/"assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        @app.get("/analytics", include_in_schema=False)
+        def frontend():
+            return FileResponse(dist/"index.html", headers={"Cache-Control": "no-cache"})
+
+    return app
+
+
+app = create_app(CONFIG)
+if __name__ == "__main__":
+    server = CONFIG["server"]
+    uvicorn.run(app, host=server["host"], port=server["port"], workers=1,
+                timeout_graceful_shutdown=3)
