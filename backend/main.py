@@ -10,13 +10,15 @@ from typing import Annotated
 
 import uvicorn
 import yaml
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .camera import Camera
 from .geometry import geometry
+from .gimbal import GimbalError
+from .gimbal_service import GimbalService
 from .radar import Radar
 from .storage import Store, rows, export
 
@@ -31,7 +33,7 @@ def create_app(cfg):
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, camera, radars
+        nonlocal store, camera, radars, gimbal
         fd = os.open(ROOT, os.O_RDONLY)
         started = []
         try:
@@ -54,6 +56,9 @@ def create_app(cfg):
                     started.append(worker)
             if camera.cfg["enabled"]:
                 started.append(camera)
+            gimbal = GimbalService(cfg.get("gimbal"), [c["port"] for c in cfg["radars"]])
+            if gimbal.cfg.enabled:
+                started.append(gimbal)
             for w in started:
                 w.start()
             app.state.workers = started
@@ -68,7 +73,7 @@ def create_app(cfg):
                 await asyncio.to_thread(store.stop)
             os.close(fd)
 
-    store = camera = radars = None
+    store = camera = radars = gimbal = None
     app = FastAPI(title="RadarSense", lifespan=lifespan)
     origins = cfg["server"].get("origins", [])
     if origins:
@@ -99,7 +104,44 @@ def create_app(cfg):
     @app.get("/api/devices")
     def devices():
         return dict(radars=radar_status(), camera=camera_status(),
-                    gimbal={"state":"disabled"}, alarm={"state":"disabled"})
+                    gimbal=gimbal.status() if gimbal is not None else {"state": "disabled"},
+                    alarm={"state":"disabled"})
+
+    def require_gimbal():
+        if gimbal is None or not gimbal.cfg.enabled:
+            raise HTTPException(409, "gimbal disabled")
+        return gimbal
+
+    @app.get("/api/gimbal/status")
+    def gimbal_status():
+        return gimbal.status() if gimbal is not None else {"state": "disabled"}
+
+    @app.get("/api/gimbal/ports")
+    def gimbal_ports():
+        if gimbal is None:
+            raise HTTPException(503, "gimbal service unavailable")
+        return gimbal.detect_ports()
+
+    @app.post("/api/gimbal/aim")
+    def gimbal_aim(payload: dict = Body(...)):
+        service = require_gimbal()
+        if "bearing_deg" not in payload:
+            raise HTTPException(422, "bearing_deg required")
+        try:
+            result = service.set_target_bearing(payload["bearing_deg"], payload.get("hold_ms"))
+        except GimbalError as exc:
+            raise HTTPException(422, str(exc))
+        if result.get("port") is None:
+            service.clear_target()
+            raise HTTPException(503, result.get("error") or "gimbal unavailable")
+        return result
+
+    @app.post("/api/gimbal/stop")
+    def gimbal_stop():
+        service = require_gimbal()
+        service.request_stop()
+        service.wait_stop(2.0)
+        return service.status()
 
     @app.get("/api/status")
     def status():
