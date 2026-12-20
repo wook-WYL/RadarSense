@@ -1,0 +1,234 @@
+"""Framework adapter for pluggable tracking algorithms.
+
+The service knows about RadarSense's radar objects, geometry model and wall
+clock, but the algorithms only see Observation/TrackResult and elapsed dt.
+Switching an algorithm is a registry lookup; algorithm implementations never
+import this module or FastAPI.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from .base import TrackerAlgorithm, TrackerAlgorithmError
+from .models import Observation, TrackResult
+from .registry import AlgorithmRegistry, default_registry
+
+
+def _finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+@dataclass(frozen=True)
+class TrackingServiceConfig:
+    enabled: bool = False
+    algorithm: str = "B"
+    rate_hz: float = 10.0
+    poll_hz: float = 50.0
+    max_frame_age_s: float = 0.5
+    lookahead_s: float = 0.18
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping | None) -> "TrackingServiceConfig":
+        raw = raw or {}
+        if not isinstance(raw, Mapping):
+            raise TrackerAlgorithmError("tracking configuration must be a mapping")
+        d = cls()
+        if "enabled" in raw and not isinstance(raw["enabled"], bool):
+            raise TrackerAlgorithmError("tracking.enabled 必须为 true/false")
+        algorithm = raw.get("algorithm", d.algorithm)
+        if not isinstance(algorithm, str) or not algorithm.strip():
+            raise TrackerAlgorithmError("tracking.algorithm 必须是非空字符串")
+
+        def number(key, low, high):
+            value = raw.get(key, getattr(d, key))
+            if not _finite_number(value) or not low <= value <= high:
+                raise TrackerAlgorithmError(f"tracking.{key} must be in {low}..{high}")
+            return float(value)
+
+        return cls(
+            enabled=raw.get("enabled", d.enabled),
+            algorithm=algorithm.strip(),
+            rate_hz=number("rate_hz", 0.1, 1000.0),
+            poll_hz=number("poll_hz", 1.0, 1000.0),
+            max_frame_age_s=number("max_frame_age_s", 0.01, 60.0),
+            lookahead_s=number("lookahead_s", 0.0, 10.0),
+        )
+
+
+class TrackingService(threading.Thread):
+    def __init__(self, raw_cfg: Mapping | None, model: Mapping | None,
+                 radars: Mapping[str, Any], registry: AlgorithmRegistry | None = None):
+        super().__init__(name="tracking", daemon=True)
+        self.raw_cfg = dict(raw_cfg or {})
+        self.cfg = TrackingServiceConfig.from_mapping(self.raw_cfg)
+        self.model = dict(model or {})
+        self.radars = dict(radars or {})
+        self.registry = registry or default_registry()
+        self.stop_event = threading.Event()
+        self._lock = threading.RLock()
+        self.enabled = self.cfg.enabled
+        self._algorithm: TrackerAlgorithm | None = None
+        self._algorithm_name = self.registry.normalize(self.cfg.algorithm)
+        self._pending: list[Observation] = []
+        self._last_seen: dict[str, tuple] = {}
+        self._last_result: TrackResult | None = None
+        self._last_step_ns: int | None = None
+        self._last_error: str | None = None
+        self._steps = 0
+        self._observations = 0
+        self._frames_seen = 0
+        self._fallback_steps = 0
+        self._state = "disabled"
+        self.runnable = False
+        if not self.enabled:
+            return
+        if self.model.get("enabled") is not True or not isinstance(self.model.get("radars"), dict):
+            self._state = "unavailable"
+            self._last_error = "geometry is disabled; tracking needs global_x_m/global_y_m targets"
+            return
+        self._algorithm = self.registry.create(self.cfg.algorithm, self.raw_cfg)
+        self.runnable = True
+        self._state = "waiting"
+
+    # ----------------------------- public API -----------------------------
+    def status(self) -> dict:
+        with self._lock:
+            latest = self._last_result.to_dict() if self._last_result is not None else None
+            result = {
+                "state": self._state, "enabled": self.enabled, "runnable": self.runnable,
+                "algorithm": self._algorithm_name,
+                "available_algorithms": self.registry.names(),
+                "rate_hz": self.cfg.rate_hz, "poll_hz": self.cfg.poll_hz,
+                "lookahead_s": self.cfg.lookahead_s,
+                "max_frame_age_s": self.cfg.max_frame_age_s,
+                "radial_speed_enabled": bool((self.raw_cfg.get("radial_speed") or {}).get("enabled", True)),
+                "steps": self._steps, "observations": self._observations,
+                "frames_seen": self._frames_seen, "fallback_steps": self._fallback_steps,
+                "last_error": self._last_error,
+                "last_update_age_s": ((time.time_ns() - self._last_step_ns) / 1e9
+                                      if self._last_step_ns is not None else None),
+                "effective_engine": (latest or {}).get("details", {}).get("engine"),
+                "latest": latest,
+            }
+            cfg = getattr(self._algorithm, "cfg", None)
+            if cfg is not None and hasattr(cfg, "to_dict"):
+                result["parameters"] = cfg.to_dict()
+            return result
+
+    def set_algorithm(self, name: str) -> dict:
+        with self._lock:
+            if not self.enabled:
+                raise TrackerAlgorithmError("tracking is disabled")
+            if not self.runnable:
+                raise TrackerAlgorithmError("tracking is unavailable: geometry is disabled")
+            new_algorithm = self.registry.create(name, self.raw_cfg)
+            self._algorithm = new_algorithm
+            self._algorithm_name = self.registry.normalize(name)
+            self._pending.clear()
+            self._last_result = None
+            self._last_step_ns = None
+            self._last_error = None
+            self._state = "waiting"
+            return self.status()
+
+    def reset(self) -> dict:
+        with self._lock:
+            if not self.runnable or self._algorithm is None:
+                raise TrackerAlgorithmError("tracking is not running")
+            self._algorithm.reset()
+            self._pending.clear()
+            self._last_result = None
+            self._last_step_ns = None
+            self._steps = 0
+            self._observations = 0
+            self._fallback_steps = 0
+            self._last_error = None
+            self._state = "waiting"
+            return self.status()
+
+    # ----------------------------- thread body -----------------------------
+    def run(self) -> None:
+        if not self.runnable:
+            return
+        interval = 1.0 / self.cfg.rate_hz
+        poll = 1.0 / self.cfg.poll_hz
+        last_step = time.monotonic()
+        next_step = last_step + interval
+        while not self.stop_event.is_set():
+            self._collect()
+            now = time.monotonic()
+            if now >= next_step:
+                with self._lock:
+                    if self._algorithm is not None:
+                        observations = list(self._pending)
+                        self._pending.clear()
+                        dt = max(now - last_step, 1e-4)
+                        try:
+                            result = self._algorithm.update(observations, dt)
+                            self._last_result = result
+                            self._last_step_ns = time.time_ns()
+                            self._steps += 1
+                            self._observations += len(observations)
+                            self._state = "running"
+                            self._last_error = None
+                            if result.details.get("engine") == "B_fallback":
+                                self._fallback_steps += 1
+                        except Exception as exc:  # keep service alive and visible
+                            self._last_error = f"{type(exc).__name__}: {exc}"
+                            self._state = "error"
+                last_step = now
+                next_step = now + interval
+            wait = min(poll, max(0.0, next_step - time.monotonic()))
+            if wait > 0:
+                self.stop_event.wait(wait)
+
+    def _collect(self) -> None:
+        with self._lock:
+            if not self.runnable:
+                return
+            now_ns = time.time_ns()
+            for radar_id, radar in self.radars.items():
+                try:
+                    status = radar.status()
+                    if status.get("state") != "connected":
+                        continue
+                    frame = getattr(radar, "latest", None)
+                except Exception:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                stamp = frame.get("timestamp_ns")
+                if not _finite_number(stamp) or (now_ns - stamp) / 1e9 > self.cfg.max_frame_age_s:
+                    continue
+                ident = (frame.get("frame_id"), stamp)
+                if self._last_seen.get(radar_id) == ident:
+                    continue
+                self._last_seen[radar_id] = ident
+                self._frames_seen += 1
+                pose = self.model.get("radars", {}).get(radar_id)
+                if not isinstance(pose, dict):
+                    continue
+                try:
+                    ox, oy = float(pose["x_m"]), float(pose["y_m"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                for target in frame.get("targets") or []:
+                    try:
+                        x, y = target.get("global_x_m"), target.get("global_y_m")
+                        if not (_finite_number(x) and _finite_number(y)):
+                            continue
+                        speed = target.get("speed_m_s")
+                        if not _finite_number(speed):
+                            speed = None
+                        self._pending.append(Observation(
+                            radar_id=radar_id, x_m=float(x), y_m=float(y),
+                            origin_x_m=ox, origin_y_m=oy,
+                            radial_speed_m_s=(float(speed) if speed is not None else None),
+                            slot=target.get("slot"), timestamp_ns=stamp,
+                        ))
+                    except (TypeError, ValueError):
+                        continue
