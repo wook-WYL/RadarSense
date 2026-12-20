@@ -43,7 +43,7 @@ CRC("123456789") = 29B1
 
 ## 3. 配置
 
-`config.yaml` 新增（同时保留 MATLAB 标准安装几何，见下节）：
+`config.yaml` 新增的云台配置如下；MATLAB v4.2 推荐安装几何基准见 `config.yaml` 的 `geometry` 注释与 README 顶部阶段二说明：
 
 ```yaml
 gimbal:
