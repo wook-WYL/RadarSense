@@ -1,114 +1,136 @@
-# RadarSense — 双路 24 GHz 毫米波雷达监测与云台跟踪平台
+# RadarSense — 基于双路24GHz毫米波雷达的目标监测系统
 
-RadarSense 是运行在树莓派 5 上的双 LD2450 目标监测系统：后端读取两路雷达和 H65 USB 摄像头，统一到同一全局二维坐标系，支持实时查看、实验记录、MJPEG 预览、抓拍、历史回放与 CSV 导出；开发分支还实现了 MATLAB v4.2 兼容的云台协议/控制、Linux 云台串口自动识别，以及可插拔的 B/D 目标跟踪算法。
+两块 LD2450 各自报告目标位置和径向速度。树莓派把两路测量画到同一坐标系，并提供 H65 摄像头预览。用有线局域网里的 PC 打开浏览器，就能观察运动、抓拍、记录一段实验，再按时间复核轨迹和照片。树莓派无需桌面环境。
 
-> **当前进度（2026-12-20）**
-> - 运行状态：软件服务可在 `http://192.168.137.191:8100` 启动（监听 `0.0.0.0:8100`）。**树莓派当前没有连接两块 LD2450、H65 相机或云台 MCU**，`/api/status` 会如实显示雷达/相机/云台离线。
-> - 安装基准：已切换为 MATLAB v4.2 推荐名义基准（44×15 mm 封装、前端面原点、中心 ±212.5 mm、yaw +31.25°/−31.25°），**实物尚未安装验证**。
-> - 云台：已实现 MATLAB 兼容协议、270°/限速/TTL/ACK 与 `/api/gimbal/*`；Linux 下自动发现 USB 串口并排除两路雷达端口；物理掉线会降级为 `disconnected`，前端 2 s 轮询内显示离线。
-> - 跟踪：已实现 B（纯位置 CV-Kalman）和 D（径向速度辅助 CV-EKF）；默认 B，可运行时切 D；D 的速度通道缺失/被拒/数值异常时按步回退 B。当前为单目标跟踪，**尚未自动驱动云台**。
-> - 文档入口：[用户使用手册](./USER_GUIDE.md) · [开发与二次开发文档](./DEVELOPMENT.md) · [实物部署与标定要求](./docs/DEPLOYMENT_AND_CALIBRATION.md) · [云台串口与自动识别](./docs/gimbal_serial.md) · [可插拔跟踪](./docs/tracking.md) · [跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md) · [阶段一接管评估（历史快照）](./RADARSENSE_PROJECT_ASSESSMENT.md)
+**第一次部署或准备答辩**请读 [用户使用手册](./USER_GUIDE.md)。**修改代码或对接控制模块**请读 [开发与二次开发文档](./DEVELOPMENT.md)。
+
+> **当前分支增量说明（2026-12-20）**：本文保留主分支原有章节和 P5-A 说明，只在原文上追加/标注分支改动。当前分支已实现 MATLAB v4.2 推荐名义安装几何、兼容云台协议与 Linux 串口自动识别（含物理掉线降级）、B/D 可插拔目标跟踪；新接口/配置见文末“当前分支新增与修改”及 [云台串口说明](./docs/gimbal_serial.md)、[可插拔跟踪](./docs/tracking.md)、[实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)。
+
+**目录**
+
+1. [功能与架构](#功能与架构)
+2. [硬件与软件](#硬件与软件)
+3. [快速安装与启动](#快速安装与启动)
+4. [双雷达安装及间距配置](#双雷达安装及间距配置)
+5. [范围与后续工作](#范围与后续工作)
+6. [当前分支新增与修改](#当前分支新增与修改)
 
 ## 功能与架构
 
-```text
-LD2450 A/B ──USB-TTL──> backend.radar（串口线程/流式解析/局部数据）
-                              │ 全局坐标 project（backend.geometry）
-                              ▼
-H65 USB 相机 ──V4L2──> backend.camera ──> Store（latest/记录/抓拍）──> FastAPI HTTP/WS ──> React 前端
-                              │
-                              ├─> TrackingService（10 Hz 聚合最新帧）──> 可插拔算法 B / D ──> /api/tracking/*
-                              │
-云台 MCU/舵机 <──115200 8N1── backend.gimbal_service（自动识别/ACK/TTL/限速）<── /api/gimbal/aim
+| 使用场景 | 页面与输出 |
+|---|---|
+| 观察运动 | 实时监测支持单雷达局部视图、双雷达统一视图、名义覆盖交集、短轨迹及目标与表格联动 |
+| 记录实验 | 按需保存两路原始帧、解析结果和几何快照，手动抓拍保存 JPEG |
+| 复核结果 | 实验分析提供距离、速度、角度、二维轨迹、雷达与槽位筛选、照片复核及 CSV 导出 |
+| 回看过程 | Replay 按历史帧时间播放，支持单步、定位、倍速、循环和同步显示已发生的抓拍 |
+
+```mermaid
+flowchart LR
+  A["LD2450 A"] -->|USB 转 TTL| R["两条串口采集线程"]
+  B["LD2450 B"] -->|USB 转 TTL| R
+  R --> G["协议解析与坐标转换"]
+  C["H65 USB 摄像头"] --> V["V4L2 采集与 JPEG 缓存"]
+  G --> S["FastAPI 单进程"]
+  V --> S
+  G -->|记录时| D[("实验与照片")]
+  S <-->|抓拍与历史读取| D
+  S <-->|有线网络 HTTP / WebSocket| P["PC 浏览器"]
 ```
 
-| 能力 | 当前状态 |
-|---|---|
-| 双雷达实时监测 | 原 P5-A 能力保留：单雷达局部图、双雷达统一扇区、短时槽位轨迹、目标表、视频预览 |
-| 记录/回放/分析 | 原能力保留：实验记录 JSONL、历史回放、曲线/轨迹/照片复核、CSV 导出 |
-| 几何投影 | MATLAB v4.2 推荐名义基准 + `origin_mode: front_center` 前端面探测原点，兼容旧 `center` 模式 |
-| 云台控制 | MATLAB v4.2 兼容 `PAN_SET/STOP/ACK`（CRC-16/CCITT-FALSE）、270° 映射、180°/s 限速、ACK 超时重试/STOP、Loopback 虚拟 MCU、物理掉线检测 |
-| 串口自动识别 | Linux udev/sysfs 枚举 `/dev/ttyUSB*`、`/dev/ttyACM*`；硬排除两路雷达端口；单一候选/唯一 hint 自动选用，多个歧义不猜测；支持 `gimbal.port` 显式指定 |
-| 目标跟踪 | 单主目标 B/D：`backend/tracking/` 纯算法 + 注册表 + `TrackingService` 适配；`GET /api/tracking/status`、运行时切换/重置 |
-| 硬件诊断 | 雷达/相机/云台状态；`GET /api/gimbal/ports` 候选详情；`last_disconnect_reason`、`last_ack`、`ack_timeouts` 等 |
-| 未完成/边界 | 实物标定、舵机 MCU 固件、真实云台/相机/雷达硬件在环、多目标关联、跟踪自动接云台、自动报警均未交付 |
+## 硬件与软件
 
-## 技术栈与目录
-
-- 树莓派 5，Debian 12 ARM64。实际虚拟环境 `~/.venvs/radarsense` 使用 **Python 3.13.5**（历史目标为 3.11）；`requirements.txt` 固定 FastAPI、Uvicorn、websockets、pyserial、NumPy、OpenCV headless、PyYAML，`pip check` 通过。
-- 前端：React 19、TypeScript、Vite 7、ECharts、SVG；实际 Node v20.19.2/ npm 9.2.0 可 `npm run check`/`npm run build`（Vite 需要 `^20.19.0` 或 `>=22.12.0`）。`frontend/dist/` 为构建产物，由后端托管。
-- 后端入口 `backend/main.py`（`create_app`、lifespan、路由、静态前端）；`radar.py`、`camera.py`、`geometry.py`、`storage.py` 为原采集/投影/存储；`gimbal.py` + `gimbal_service.py` + `serial_detect.py` 为云台；`tracking/` 为可替换跟踪；`tests/` 为无硬件单元/集成测试；详细说明与配置见 [DEVELOPMENT.md](./DEVELOPMENT.md)。
-- 工程根目录放 `config.yaml`、`requirements.txt`、`start.sh`、`install.sh`；运行数据按需写入 `config.storage.directory`（默认 `data/`）。
+- 树莓派 5、匹配的电源和存储介质，2 块 LD2450、2 个 USB 转 TTL 模块、1 台 H65 USB 摄像头、网线和 PC。当前环境为 Debian 12 ARM64、Python 3.11，目标部署机为 8 GB 版树莓派 5。（当前分支实测说明：树莓派 venv 实际为 **Python 3.13.5**，`pip check` 通过；部署目标 3.11 仍可用，以 `python --version` 为准。）
+- 后端使用 FastAPI、Uvicorn、WebSocket、pyserial、NumPy、OpenCV Headless 和 PyYAML。前端使用 React、TypeScript、Vite、SVG 和 ECharts。浏览器资源本地打包。（当前分支 Node v20.19.2/npm 9.2.0 实测可 `npm run check`/`build`，满足 Vite `^20.19.0` 或 `>=22.12.0`。）
+- `backend/` 包含服务、雷达、摄像头、几何和存储代码。`frontend/src/` 是界面源码，`frontend/dist/` 是构建输出。根目录放置 `config.yaml`、`requirements.txt`、`install.sh` 和 `start.sh`。运行数据按需写入 `data/`。（当前分支新增 `backend/gimbal.py`、`gimbal_service.py`、`serial_detect.py`、`backend/tracking/`、`docs/`、`tests/`；目录/接口说明见文末和 [DEVELOPMENT.md](./DEVELOPMENT.md)。）
 
 ## 快速安装与启动
 
+以下命令在树莓派工程根目录执行。准备好 Python 3.11、venv、设备权限及可用依赖源。先按[硬件识别步骤](./USER_GUIDE.md#硬件识别与配置)核对左右雷达和相机。（当前分支实际使用 Python 3.13.5 venv；先用 `~/.venvs/radarsense/bin/python --version`/`pip check` 核对。）
+
 ```bash
-cd /home/wook/RadarSense
-# 首次安装/核对 Python 依赖（已存在 venv 时无需重复）
-bash install.sh                    # 创建或复用 ~/.venvs/radarsense 并 pip check
+ip -br addr
+ls -l /dev/serial/by-path/ /dev/v4l/by-id/
+bash install.sh
+```
 
-# 前端（仅修改前端源码或缺少 dist 时需要）
-(cd frontend && npm ci && npm run check && npm run build)
+安装脚本创建或复用 `~/.venvs/radarsense` 并检查依赖。可用 `RADARSENSE_VENV` 指向其他专用虚拟环境。将 `config.yaml` 的 `server.host` 改为本机有线地址，核实设备路径与安装参数。可用 `RADARSENSE_CONFIG` 指定另一份完整配置的绝对路径。（**当前分支更新**：`server.host` 已由失效的 `192.168.77.221` 改为 `0.0.0.0:8100`，当前有线地址 `192.168.137.191`；仍可按环境改回指定有线 IP。接口无认证，`0.0.0.0` 仅用于可信网络。）
 
-# 启动唯一后端（前台；Ctrl+C 正常退出）
+**前端静态资源**　完整交付包如已包含有效的 `frontend/dist/index.html` 及对应资源，可直接启动。从源码部署时在具备 Node.js 22.12+ 和 npm 的构建机上，从工程根目录执行下列命令。也可在 PC 构建并将整个 `frontend/dist/` 复制到树莓派相同位置。（当前分支实测 Node v20.19.2 同样满足 Vite 的 `^20.19.0`。）
+
+```bash
+(cd frontend && npm ci && npm run build)
+```
+
+**启动**　确认没有同项目服务在运行，在树莓派执行以下命令。正式运行只需一个 Python 进程，前台按 Ctrl+C 正常停止。
+
+```bash
 bash start.sh
 ```
 
-- 浏览器/接口地址用树莓派当前有线地址，例如 `http://192.168.137.191:8100/`；`/analytics` 为实验分析，`/api/status` 查看状态，`/docs` 为 OpenAPI。
-- `config.yaml` 的 `server.host: 0.0.0.0` 允许从有线局域网访问，同时本机 Vite 默认代理 `127.0.0.1:8100` 可用。**接口无登录认证**，只应在可信网络使用；如无线网络不可信应设防火墙或把 `server.host` 改为指定有线 IP。另一份完整配置可用 `RADARSENSE_CONFIG=/abs/path.yaml` 指定。
-- 启停前确认没有同项目第二个进程（lifespan 对工程根目录加排他锁）；系统温度/相机失败重试等运行现象见用户手册。
+**浏览器访问**　把示例地址 `http://192.168.77.221:8100` 换成实际有线地址及端口。`/` 为实时监测，`/analytics` 为实验分析，`/api/status` 检查采集状态，`/docs` 查看接口。仅在可信网络内使用，接口无登录认证。（当前分支实际地址示例 `http://192.168.137.191:8100`；`/api/status` 新增 `tracking`，`gimbal` 为实时状态，新增 `/api/gimbal/*`、`/api/tracking/*`。）
 
-## 当前配置要点（完整值见 `config.yaml`）
+## 双雷达安装及间距配置
+
+面向监测区，A 在左、B 在右，保持同一水平面。名义中心连线中点为系统原点，X 向右、Y 向前，正前方 0°，右偏为正。测量原点近似取板中心。板长指横向宽度，净间距指两板相邻边缘的空隙。
+
+> **以下为原主分支 P5-A 的平行安装公式、表与示例，保留不改**；当前分支的 MATLAB v4.2 推荐基准（44×15 mm 封装、前端面原点、中心距 0.425 m、yaw +31.25°/−31.25°）见本节末尾“当前分支更新”和文末新增小节。旧/其他配置仍可用原 `center` 模式。
+
+平行安装时 $d=L_A/2+g+L_B/2$。两块板均为 50 mm、净间距 40 mm 时，中心距为 90 mm，A、B 原点分别为 $(-0.045,0)$ 和 $(0.045,0)$ m。以下字段属于 `geometry`，保留其余字段。
 
 ```yaml
-server: {host: 0.0.0.0, port: 8100}
-geometry:
-  enabled: true
-  origin_mode: front_center
-  reference: matlab-v4.2-recommended
-  radar_a_length_m: 0.044        # 封装长边沿前向；宽 0.015 m
-  radar_b_length_m: 0.044
-  gap_m: 0.389350298581          # MATLAB 推荐矩形间隙记录值
-  center_distance_m: 0.425       # 中心距 425 mm（名义值，待实物量测）
-  yaw_a_deg: 31.25
-  yaw_b_deg: -31.25
-  offset_a_y_m: 0.00625
-  offset_b_y_m: 0.00625
-gimbal:
-  enabled: true
-  port: auto                     # 或显式 /dev/serial/by-id/...；port_hints 可辅助唯一识别
-  baudrate: 115200
-  loopback: false
-  control_hz: 10
-  ttl_ms: 350
-  max_rate_deg_s: 180
-  # release_dtr/rts: true, boot_delay_s: 1.5（MATLAB v4.2 安全打开）
-tracking:
-  enabled: true
-  algorithm: B                   # B=位置 CV-Kalman 基线（默认）；D=径向速度辅助 CV-EKF
-  rate_hz: 10
-  measurement_std_m: 0.055       # MATLAB 默认 55 mm，待实物标定
-  fusion_radius_m: 0.35
-  lookahead_s: 0.18
-  radial_speed:
-    enabled: true                # 仅 D 使用；false 时 D 每一步退化为 B
-    measurement_std_m_s: 0.10    # 保守占位值，需径向速度实测标定
+radar_a_length_m: 0.05
+radar_b_length_m: 0.05
+gap_m: 0.04
+center_distance_m: null
+yaw_a_deg: 0.0
+yaw_b_deg: 0.0
 ```
 
-- 当前 `config.yaml` 的 `radars[*].port`、`camera.device` 还是示例/上一环境路径；接入实物后必须按 [用户使用手册](./USER_GUIDE.md) 与 [实物部署与标定要求](./docs/DEPLOYMENT_AND_CALIBRATION.md) 替换。
-- 运行时切换跟踪算法：`POST /api/tracking/algorithm {"algorithm":"D"}` 或 `{"algorithm":"B"}`（不写回配置文件，重启恢复默认）；`POST /api/tracking/reset` 清空航迹；`GET /api/tracking/status` 查看 `effective_engine`、`fallback_steps` 等。D 的自动回退和配置详见 [docs/tracking.md](./docs/tracking.md)。
-- 云台手动方位控制：`POST /api/gimbal/aim {"bearing_deg":30,"hold_ms":1500}`（0°=全局 +Y，右正）、`POST /api/gimbal/stop`；离线时返回 503/状态说明，详见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)。
+| 边缘净间距 | `gap_m`（米） | 中心距 |
+|---|---:|---:|
+| 20 mm | 0.02 | 70 mm |
+| 40 mm | 0.04 | 90 mm |
+| 60 mm | 0.06 | 110 mm |
+| 100 mm | 0.10 | 150 mm |
 
-## 测试与验收
+- 保持 `center_distance_m: null` 时，平行移动只改 `gap_m`。旋转后建议重新量中心距，填写实测值覆盖公式。向外各转 10° 时 `yaw_a_deg` 填 −10，`yaw_b_deg` 填 10。
+- `offset_a_x_m`、`offset_a_y_m` 及 B 的对应项沿系统轴修正原点，未标定填 0。启用几何时忽略 `radars` 旧位姿字段。关闭时只展示局部坐标。板长 0.001–1 m，净间距 0–12 m，实测中心距 0.001–13 m，修正 ±1 m，偏角 ±180°。
+- **平行示例与当前配置不同。** 本次审查的配置是 `gap_m: 0.40`、左右偏角 −31°、+31°，计算中心距 450 mm。安装前以实物为准。（**当前分支更新**：正式 `config.yaml` 已改为 MATLAB v4.2 `recommended_layout` 名义基准：`origin_mode: front_center`、`reference: matlab-v4.2-recommended`、板长 0.044 m、宽 0.015 m、`gap_m: 0.389350298581`、`center_distance_m: 0.425`、`yaw_a_deg: 31.25`、`yaw_b_deg: -31.25`、A/B `offset_y=0.00625`、`offset_x=0`。实物未安装验证，测量方法见 [部署标定文档](./docs/DEPLOYMENT_AND_CALIBRATION.md)。）
+- 更换板卡或 USB 口后，用 `ls -l /dev/serial/by-path/` 逐个核对左右端口及 `radars` 路径。先停止实验，再按[启停步骤](./USER_GUIDE.md#首次安装与部署)重启后端。刷新页面并核对 `/api/geometry` 的 `center_distance_m`、`source` 和 `radars`。无需重新构建前端。
 
-```bash
-cd /home/wook/RadarSense
-~/.venvs/radarsense/bin/python -m unittest discover -s tests -v   # 无硬件：协议/几何/串口识别/跟踪/掉线回归
-(cd frontend && npm run check)
-```
-
-当前无硬件测试 **35 项通过**：MATLAB 几何与云台字节向量、舵机映射/限速、ACK 流解析、串口自动识别排序/排除、PTY 虚拟 MCU、云台物理路径消失掉线、B 的 MATLAB 数值回归、D 辅助/回退、运行时切换、算法注册替换等。真实雷达/相机/舵机/云台 MCU 尚未验收；具体操作、标定项和验收表见 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。
+**当前分支更新：MATLAB v4.2 安装几何基准。** 当前配置把 `radars.A.x_m/y_m`（实际投影端点）定义为**封装前端面探测原点**：配置 x/y 是封装几何中心，探测原点 `O=C+R[0;L/2]` 沿各自 yaw 前向偏移 22 mm；`/api/geometry` 同时返回 `center_x_m/center_y_m/package_length_m`、`origin_mode: front_center`、`reference`、宽度字段。矩阵/公式与原 P5-A 一致：`X=x·cosθ+y·sinθ+tx`，`Y=−x·sinθ+y·cosθ+ty`，`atan2(X,Y)`，右偏为正；只是模型参数/原点按 MATLAB 标准。`origin_mode: center`（旧模式）仍被 `backend/geometry.py` 支持用于旧配置。
 
 ## 范围与后续工作
 
-当前保留 P5-A 的双雷达实时监测、实验记录、回放与分析能力，并新增阶段二的 MATLAB 基准几何、云台兼容层与自动识别，以及阶段三的 B/D 可插拔跟踪。后续顺序建议：接实物并完成几何/相机/云台/速度标定 → 验证云台 TTL/限速/ACK 与真实 MCU 固件 → 用实测数据比较 B/D 并调 `measurement_std_m`、`radial_speed.measurement_std_m_s` → 单目标稳定后扩展多目标关联 → 独立桥接层把 `TrackResult.predicted_*` 转为 `GimbalService.set_target_bearing`（自动控制默认不启用，须先通过安全验收）。跨雷达关联、人数去重、自动报警、完整云台视觉闭环等仍未实现。
+当前完成二维坐标统一。6 m、±60° 是各自的名义扇区，交集只表达几何覆盖。槽位会复用，同一人可能有两个测量点，不能相加计人数。速度始终是原始径向速度。旧实验缺少几何快照时保留局部显示。
+
+历史照片仅含抓拍，没有连续录像。进行中的实验按加载时刻读取，页面最多载入前 30,000 帧，完整数据请导出 CSV。后续可开展实物标定、跨雷达关联、跟踪、云台控制、自动报警及抓拍准确率评价。上述能力尚未交付。（**主分支当时的状态**；当前分支已增量实现云台协议/控制、Linux 云台串口自动识别、单主目标 B/D 跟踪，详见下节。实物标定/多目标关联/自动报警/自动相机联动仍未交付。）
+
+## 当前分支新增与修改
+
+> 本节是追加内容，不替换上文主分支说明。当前分支 `feature/raspberry-pi-integration`；提交作者/推送身份为 `wook-WYL <2172748820@qq.com>`。当前树莓派**未连接** LD2450/H65/云台 MCU，接口显示离线为真实状态；下列新增功能均在无硬件单元/回环/PTY 上验证，实物未验收。
+
+### 1. 运行状态与测试
+
+- `server.host: 0.0.0.0`、`port: 8100`（当前 eth0 192.168.137.191）；`RADARSENSE_CONFIG` 仍可指定完整替代配置。实际 venv Python 3.13.5、Node v20.19.2；`pip check`、`npm run check`、`npm run build` 均通过。无硬件 `python -m unittest discover -s tests -v` 当前 **35 项通过**。
+- 当前 `config.yaml`：`gimbal.enabled: true, port: auto, baudrate: 115200, loopback: false`；`tracking.enabled: true, algorithm: B`；完整默认值见配置文件与 [DEVELOPMENT.md](./DEVELOPMENT.md)。
+
+### 2. 云台、串口自动识别与掉线修复
+
+- `backend/gimbal.py`：MATLAB v4.2 兼容的 `PAN_SET(0x01)/STOP(0x02)/ACK(0x81)`、CRC-16/CCITT-FALSE、270° 行程映射、180°/s 限速、PWM 理论值、`VirtualServo`；固定字节向量与 MATLAB 一致。
+- `backend/gimbal_service.py`：独立云台线程；自动检测/重连；目标租约（默认 1000 ms）内按 10 Hz 发送带 350 ms TTL 的 PAN_SET；校验 ACK（seq/type/status/回显角度）；超时重试；`/api/gimbal/stop` 与退出时发送 STOP；pyserial DTR/RTS 安全打开顺序（默认 1.5 s boot delay）。`POST /api/gimbal/aim {"bearing_deg":90,"hold_ms":1500}` 仅手动 API，跟踪器尚未自动接云台。
+- `backend/serial_detect.py`：Linux udev/sysfs 元数据枚举 `/dev/ttyUSB*`、`/dev/ttyACM*`；硬排除 `radars[*].port` 对应真实节点（支持 by-path/by-id）；物理 USB 优先；`gimbal.port_hints` 仅唯一命中生效；只剩唯一物理 USB 串口才自动选，多个候选返回 `ambiguous` 不盲写；检测不打开不写端口。`GET /api/gimbal/ports` 查看候选/排除/歧义。
+- **掉线修复**：`SerialTransport.check_health()` 每个控制周期检查路径存在、fd 有效、节点身份 `(st_dev,st_ino,st_rdev)` 未变、`in_waiting` ioctl 不报错；拔掉 USB / by-id 消失 / 重枚举为不同节点时立即关旧 fd、`state: disconnected`、`port: null`、记录 `last_disconnect_reason`，随后自动重检测。空闲未发命令也能发现；I/O 异常同样降级不杀线程。前端 `Monitor.tsx` 的 `useLive` 每 2 s 拉 `/api/status`，`disconnected` 显示离线。原 bug 现场复现：进程 fd 指向 `/dev/ttyUSB2 (deleted)` 而 API 仍 `connected,error:null,frames_sent:0`；修复后重启无设备为 `disconnected`，PTY 路径消失回归测试通过。
+
+### 3. 可插拔跟踪 B / D
+
+- `backend/tracking/`：`models.py`（`Observation`/`TrackResult`）、`base.py`（`TrackerAlgorithm` Protocol）、`registry.py`（`AlgorithmRegistry`/`default_registry`）、`kalman.py`（纯 NumPy B/D）、`service.py`（`TrackingService` 适配）、`__init__.py`。算法不 import FastAPI/串口/Store；只接受全局 SI `Observation` 和实际 `dt`，未来可注册替换为其他算法做实验。
+- **B `CVKalmanTracker`**：MATLAB `track.updateTracker` 的 SI 移植（CV-KF、卡方门限 13.816、双雷达等权融合 R/m + Joseph、初始焦点 [0,3] m、coasting/lost/reinit、0.18 s 线性外推）；与 MATLAB 参考数值一致。
+- **D `RadialSpeedCVKalman`**：在 B 的位置更新后加入径向速度 EKF 标量更新（`h=e·v`，`e=(target−radarOrigin)/d`，`S=HPHᵀ+σv²`，NIS≤9 默认）。速度缺失/NaN/超量程/过近/新息超门限/协方差非正定等被跳过；若该步无速度成功则整步回退 B 后验，`details.engine="B_fallback"` + `fallback_reason/speed_measurements_rejected`；部分成功仍 D 并记录被拒。`radial_speed.enabled:false` 时 D 与 B 逐位一致（单元测试）。默认 `measurement_std_m_s:0.10` 等是未标定占位值。
+- `TrackingService`：轮询雷达 `latest`（connected、age≤max_frame_age_s、新 frame_id/timestamp），全局坐标/速度帧转 Observation；10 Hz 调用当前算法；`GET /api/tracking/status`（含 `algorithm/available_algorithms/effective_engine/fallback_steps/latest/...`）；`POST /api/tracking/algorithm {"algorithm":"B"|"D"}` 运行时切换（重置航迹，不写回配置，重启回默认 B）；`POST /api/tracking/reset`。`/api/status` 顶层增加 `tracking`。当前仅单主目标；无多目标关联/自动云台桥接/前端轨迹面板。
+- 配置：`tracking.rate_hz:10, poll_hz:50, max_frame_age_s:.5, lookahead_s:.18, process_accel_std_m_s2:.3, measurement_std_m:.055, gate_chi2:13.816, fusion_radius_m:.35, init_velocity_std_m_s:.9, init_focus_x_m:0, init_focus_y_m:3.0, max_missed_frames:10`；`radial_speed.enabled:true, measurement_std_m_s:.10, gate_chi2:9.0, min_range_m:.2, max_abs_m_s:10.0`。
+
+### 4. 文档与边界
+
+- 详细文档：[云台串口与自动识别](./docs/gimbal_serial.md) · [可插拔跟踪 B/D 与切换/注册](./docs/tracking.md) · [雷达/摄像头/云台实物部署与标定操作](./docs/DEPLOYMENT_AND_CALIBRATION.md) · [跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md) · [阶段一接管评估历史快照](./RADARSENSE_PROJECT_ASSESSMENT.md)。
+- 当前仍未完成：实物雷达/相机/云台与舵机 MCU 在环测试、PWM/限位/TTL 实物标定、几何实际测量、多目标关联/去重、自动报警、自动抓拍准确率；`alarm` 仍为 disabled 占位，`/api/geometry` 的 range/FOV 6m/±60°仍是名义显示。所有参数改动/实物验证请记录到部署标定文档，不要以名义值当实测。
