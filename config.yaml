@@ -31,7 +31,31 @@ camera:
   jpeg_quality: 95
 
 gimbal:
-  enabled: false
+  enabled: true
+  # auto: inspect Linux USB-serial metadata, exclude radar ports, and prefer a
+  # configured port_hints match. An explicit path (or stable by-id link) disables auto.
+  port: auto
+  baudrate: 115200
+  loopback: false
+  detect_interval_s: 2.0
+  port_hints: []
+  control_hz: 10
+  ack_timeout_ms: 120
+  ack_retries: 1
+  target_timeout_ms: 1000
+  servo_travel_deg: 270.0
+  center_travel_deg: 135.0
+  bearing_range_deg: [-135.0, 135.0]
+  direction: 1
+  pwm_min_us: 500
+  pwm_max_us: 2500
+  max_rate_deg_s: 180.0
+  initial_travel_deg: 135.0
+  lookahead_s: 0.18
+  ttl_ms: 350
+  release_dtr: true
+  release_rts: true
+  boot_delay_s: 1.5
 
 alarm:
   enabled: false
@@ -43,17 +67,24 @@ alarm:
 storage:
   directory: data
 
-# 统一空间启用时，安装位姿仅由下列参数计算。
+# MATLAB v4.2 recommended nominal baseline (not yet physically verified):
+# package centres (-212.5, 6.25) / (212.5, 6.25) mm, yaw +31.25 / -31.25 deg,
+# centre distance 425 mm, rectangular gap 389.350298581 mm, 44 x 15 mm package,
+# detection origin at the front-face centre (22 mm forward along each radar).
 geometry:
   enabled: true
   layout: horizontal
-  radar_a_length_m: 0.05
-  radar_b_length_m: 0.05
-  gap_m: 0.40
-  center_distance_m: null
-  yaw_a_deg: -31.0
-  yaw_b_deg: 31.0
+  reference: matlab-v4.2-recommended
+  origin_mode: front_center
+  radar_a_length_m: 0.044
+  radar_b_length_m: 0.044
+  radar_a_width_m: 0.015
+  radar_b_width_m: 0.015
+  gap_m: 0.389350298581
+  center_distance_m: 0.425
+  yaw_a_deg: 31.25
+  yaw_b_deg: -31.25
   offset_a_x_m: 0.0
-  offset_a_y_m: 0.0
+  offset_a_y_m: 0.00625
   offset_b_x_m: 0.0
-  offset_b_y_m: 0.0
+  offset_b_y_m: 0.00625
