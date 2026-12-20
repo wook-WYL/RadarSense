@@ -4,7 +4,7 @@
 
 **第一次部署或准备答辩**请读 [用户使用手册](./USER_GUIDE.md)。**修改代码或对接控制模块**请读 [开发与二次开发文档](./DEVELOPMENT.md)。
 
-> **阶段二更新（2026-12-20）**：已实现 MATLAB v4.2 兼容的云台协议/控制器与 Linux 下位机串口自动识别，配置与接口见 [云台串口说明](./docs/gimbal_serial.md)；安装几何基准已切换为 MATLAB v4.2 推荐名义值（实测前仍为未验证基准）；跟踪算法选型见 [目标跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。下文保留最初 P5-A 的功能/安装说明，与阶段二不一致处以新文档和 `config.yaml` 为准。
+> **阶段二更新（2026-12-20）**：已实现 MATLAB v4.2 兼容的云台协议/控制器与 Linux 下位机串口自动识别，配置与接口见 [云台串口说明](./docs/gimbal_serial.md)；安装几何基准已切换为 MATLAB v4.2 推荐名义值（实测前仍为未验证基准）；跟踪算法选型见 [目标跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)，其中 B/D 已实现（默认 B，可切换 D 并逐帧回退 B），见 [可插拔目标跟踪](./docs/tracking.md)；实物部署与标定要求见 [部署与标定操作](./docs/DEPLOYMENT_AND_CALIBRATION.md)。下文保留最初 P5-A 的功能/安装说明，与阶段二不一致处以新文档和 `config.yaml` 为准。
 
 **目录**
 

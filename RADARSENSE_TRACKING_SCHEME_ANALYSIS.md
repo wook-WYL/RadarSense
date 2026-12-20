@@ -2,7 +2,7 @@
 
 > 评估日期：2026-12-20
 > 适用基线：树莓派项目 `feature/raspberry-pi-integration`，LD2450 双雷达，MATLAB v4.2 算法/仿真资料
-> 本文是算法选型分析，不包含生产跟踪器实现；本轮只实现了 MATLAB 兼容云台协议、串口自动识别和 MATLAB 标准安装几何基准。
+> 本文是算法选型分析。B（纯位置 CV-Kalman）和 D（径向速度辅助 CV-EKF，可逐帧回退 B、可开关）已在后续提交实现，代码/配置/接口与替换实验方法见 [docs/tracking.md](./docs/tracking.md)，实物部署与标定操作见 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。
 
 ## 0. 结论摘要
 

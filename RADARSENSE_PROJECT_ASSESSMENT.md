@@ -9,7 +9,7 @@
 | MATLAB 对照基线 | 本机 `D:\ZILIAO\MATELAB\radar_layout_simulator_2`，版本 v4.2 |
 | 本阶段范围 | 接管评估、IP 绑定修复、协议审查、MATLAB 算法迁移可行性评估；**不迁移算法、不改串口协议和控制逻辑** |
 
-> **阶段二状态说明（2026-12-20 后续提交）**：本文件是阶段一接管时的基线评估快照。随后已按用户决定完成：提交作者/推送身份改为 `wook-WYL <2172748820@qq.com>`；安装几何切换为 MATLAB v4.2 推荐基准；新增 MATLAB 兼容云台协议/控制器与 Linux 下位机串口自动识别；新增跟踪方案对比文档。云台/串口与几何的新状态见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)，跟踪选型见 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。下文保持阶段一原貌，其中“云台未实现/旧几何”等结论仅指当时基线；当前设备仍未接实物，真实硬件验证状态未变。
+> **阶段二状态说明（2026-12-20 后续提交）**：本文件是阶段一接管时的基线评估快照。随后已按用户决定完成：提交作者/推送身份改为 `wook-WYL <2172748820@qq.com>`；安装几何切换为 MATLAB v4.2 推荐基准；新增 MATLAB 兼容云台协议/控制器与 Linux 下位机串口自动识别；新增跟踪方案对比文档。云台/串口与几何的新状态见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)，跟踪选型见 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)；B/D 跟踪已实现并通过无硬件回归，见 [docs/tracking.md](./docs/tracking.md)，实物部署/标定见 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。下文保持阶段一原貌，其中“云台未实现/旧几何”等结论仅指当时基线；当前设备仍未接实物，真实硬件验证状态未变。
 
 **结论先行**
 

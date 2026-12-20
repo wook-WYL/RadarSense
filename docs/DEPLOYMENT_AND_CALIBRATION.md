@@ -1,0 +1,155 @@
+# RadarSense 雷达 / 摄像头 / 云台实物部署建议与标定需求
+
+> 版本：2026-12-20，适用开发分支 `feature/raspberry-pi-integration`。
+> 当前状态：树莓派上只有软件开发环境；`/dev/ttyUSB*`、`/dev/ttyACM*`、`/dev/v4l/by-id/` 均不存在，双雷达/相机/云台 MCU 都未接。本文是**实物到场后的操作顺序、检查项与标定记录要求**，不是已完成的实测结果。
+> 参考：MATLAB `recommended_layout.m`/`+radar/defaultParams.m`/`+radar/poseToGeometry.m`、MATLAB `docs/06_serial_port_detection.md`、LD2450 官方协议 V1.03、本项目 `docs/gimbal_serial.md`、`docs/tracking.md`。
+
+## 0. 安全边界与部署顺序
+
+- 任何参数修改前先备份 `config.yaml`（运行配置可用 `RADARSENSE_CONFIG=/home/wook/RadarSense/config.yaml` 指定），并确认没有实验在记录（`GET /api/recording/status`）。
+- 建议顺序：**机械安装/走线 → 两台雷达分别接入识别 → H65 相机 → 云台先 Loopback/虚拟 MCU 验证 → 接真实 MCU（舵机先脱开负载、限流供电）→ 标定与验收 → 最后才考虑启用 D/自动联动**。
+- 舵机动力电源与树莓派逻辑电源分开；MCU/舵机 5–6 V 大电流不要从 GPIO 取电。树莓派 UART IO 是 3.3 V，USB-TTL 与 MCU 逻辑电平需匹配，信号地共地；接线前断电。
+- 当前后端接口无认证，`server.host: 0.0.0.0` 仅在可信有线网络使用；调试电脑不要同时运行第二个 RadarSense 采集后端。
+
+## 1. 安装前的硬件与软件准备
+
+| 类别 | 清单/检查 | 备注 |
+|---|---|---|
+| 主控 | 树莓派 5（Debian 12 ARM64），项目 venv `~/.venvs/radarsense` | `pip check` 应通过；当前实际 Python 3.13.5，文档旧目标 3.11，需在报告中记录实际版本 |
+| 雷达 | 2× HLK-LD2450，2× USB-TTL 模块；供电 5 V、能力>200 mA，IO 3.3 V | 官方协议默认 256000 8N1，10 Hz；每路每帧最多 3 目标；板卡裸模块约 44×15 mm |
+| 相机 | 1× H65 USB 摄像头（UVC/MJPEG） | 镜头/云台支架固定牢靠，线缆留活动余量 |
+| 云台 | 水平 270° 舵机、支持本项目自定义协议（或可烧录）的 MCU、独立舵机电源 | 当前仓库无 MCU 固件；MCU 必须实现 `docs/gimbal_serial.md` 的 CRC/帧/ACK/TTL 语义。只控制水平方位，不含俯仰 |
+| 工具 | 卷尺/直尺、角度尺或倾角仪、标记胶带、可调限流电源、绝缘/固定件、测试参考靶（角反/静止人/带标记移动物） | 标定数据用 CSV/JSON 保存并注明日期、固件、接线、人员 |
+| 软件 | `git status` 在开发分支；`bash start.sh` 可启动；`python -m unittest discover -s tests -v` 通过 | 无实物时 API 会如实返回雷达/相机/云台 disconnected，不是故障 |
+
+当前配置是 MATLAB v4.2 **推荐名义基准**（尚未实物验证）：两端是 44×15 mm 封装、前端面探测原点（前伸 22 mm）、中心 (-212.5, 6.25)/(+212.5, 6.25) mm、yaw +31.25°/−31.25°。它要求两块雷达**左右对称、长边朝各自局部 +Y 前向、向外/内按 MATLAB 推荐的相向偏转**（左雷达正 yaw 指向右前；右雷达负 yaw 指向左前）。安装时不要仅凭“看起来对称”判断，最终以实测 yaw/中心位置为准。
+
+## 2. 机械安装建议
+
+### 2.1 基准定义（先统一语言）
+
+- 全局 X 向右、Y 向前；原点为两雷达名义封装中心连线的中点；`atan2(X,Y)` 度，0°=+Y，右偏为正。局部 x 右、y 前；LD2450 原始 X 正值对应面向雷达时的右侧，Y 正向前；速度原始径向，正=远离。
+- MATLAB 基准中 `pose.x/y` 是**封装几何中心**，探测原点 `O=C+R[0;L/2]`；本项目 `/api/geometry` 返回的 `radars.A.x_m/y_m` 是投影实际使用的**前端面原点**，同时给出 `center_x_m/center_y_m` 方便和卷尺实测的中心位置对照。两者不要混用。
+- 全球坐标系原点/云台转轴暂约定为雷达中心中点；如果机械云台转轴和该点有偏移，后续自动瞄准必须把该偏移纳入几何/桥接计算，不能用手动 `/api/gimbal/aim` 的角度直接当目标相对云台轴的方位。本轮自动跟踪尚未接云台，先记录偏移即可。
+
+### 2.2 安装步骤
+
+1. 选刚性安装板/支架（MATLAB 仿真底板边界 `boardX ±350 mm, boardY ±300 mm` 仅其模型假设，可作为起始布置参考；以实际固定结构为准）。两雷达保持同一水平高度（二维模型假设），镜头/雷达朝向同向基准，紧固防松、减少振动。
+2. 按名义基准放置 A（左）、B（右）：封装中心约 A(-212.5, +6.25) mm、B(+212.5, +6.25) mm，中心距 425 mm；A 的 yaw≈+31.25°、B≈−31.25°（朝内交叉覆盖）。用胶带标记理论中心/前方轴；**只作为起始名义值**。
+3. 板卡长边沿前向，模块前方（探测方向）不要被支架/线缆/外壳遮挡；雷达面朝监测区，镜头在云台轴上并且尽量与雷达基准同高。
+4. 预留 USB 线弯曲半径与应力释放，USB 插头固定；两路雷达的 USB-TTL 建议插在可复现的固定物理口，记录 `by-path`；云台 MCU 用自己的 USB 串口/线（勿与雷达 UART 共用）。
+5. 记录：实物照片（俯视/正视）、中心距、yaw（用角度尺/手机水平仪或贴纸几何测量）、两雷达探测原点与基准原点的偏差、相机光轴中心坐标、云台轴坐标。**未实测前保持配置 `reference: matlab-v4.2-recommended`，仅代表名义基准。**
+
+> 注意：当前物理安装要求是按 MATLAB 推荐值布置，非说当前房间已经如此。若现场空间导致必须改角度/间距，先记录实测值再改配置，并重新评估覆盖/重叠以及 MATLAB 仿真的参数是否还适用。
+
+## 3. 雷达接入、识别与标定
+
+### 3.1 接入与固定设备名
+
+```bash
+ip -br addr                     # 核对有线地址，例如当前 eth0 192.168.137.191
+ls -l /dev/serial/by-path/ /dev/serial/by-id/
+id                              # 确认用户属于 dialout 组；否则 sudo usermod -aG dialout $USER 后重新登录
+```
+
+- 逐个拔插 USB-TTL，观察哪些 `/dev/ttyUSB*` 和 by-path/by-id 出现；把 A 的线插回 A 的固定口，B 同理。Linux 的 `/dev/ttyUSB0/1` 数字可能随枚举顺序变化，配置优先用 `/dev/serial/by-path/...` 或 `/dev/serial/by-id/...` 稳定链接。当前 `config.yaml` 里两个 `platform-xhci-hcd...` 是示例/上一环境的值，本机必须用 `ls` 看到的名字替换。
+- 对应修改 `config.yaml` 的 `radars[0].port`（A 左）和 `radars[1].port`（B 右）；**不要交换 A/B**。保持 `baudrate: 256000`、`enabled: true`，后端不发送雷达配置命令。
+- 云台自动识别以当前配置的雷达端口为排除项；确认 `radars[*].port` 在接入后能 resolve 到实际 tty，之后 `GET /api/gimbal/ports` 才能正确把它们排除。
+
+### 3.2 上电验收（先看状态，不急着调参数）
+
+```bash
+curl -fsS http://127.0.0.1:8100/api/status | python3 -m json.tool | less
+curl -fsS http://127.0.0.1:8100/api/radar/A/latest
+curl -fsS http://127.0.0.1:8100/api/radar/B/latest
+```
+
+合格基线（记录实际值）：A、B `state=connected`；`frames`/`bytes_received` 持续增长；`fps` 应接近 LD2450 典型 10 Hz（由后端按实际收帧时间估算，记录偏差）；`age_s` 小且稳定；`skipped_bytes` 不持续快速增长；`raw_frame` 为 30 字节大写 hex；`target_count` 0–3。用静止参考物确认目标只在对应扇区出现；越过 2 s 无有效帧应转 error/stale，这是预期异常处理。若只有一路在线，先查 `by-path`/线缆/供电/USB口；不要把 A 的端口填到 B。
+
+可在 `RADARSENSE_CONFIG` 指向的隔离配置里只启用 A，逐个核对左右/坐标符号；记录每路独立检测结果。记录真实录制的数据目录（默认 `data/sessions/<id>/frames.jsonl`）用于离线标定，避免覆盖原始数据。
+
+### 3.3 雷达标定项目与方法
+
+| 标定项 | 操作 | 输出/配置动作 |
+|---|---|---|
+| 设备映射 | 屏蔽 A/B 单个雷达，观察 `/api/status`、`/api/radar/latest`；确认 A 在左、B 在右；用手从右向左移动，检查局部 `x_m`/`angle_deg` 右正左负 | 固定 by-path/by-id；错误则改端口或安装朝向，不改协议 |
+| 安装中心位姿 | 用卷尺/卡尺量两封装中心间距（或按实际 `center_distance_m` 实测值）、中点偏移；角度尺测各 yaw；确认雷达 A/B 封装朝向 | 更新 `geometry.center_distance_m`（实测优先）、`offset_*_x_m/y_m`、`yaw_*_deg`、`radar_*_length_m`；`gap_m` 可留作记录值 |
+| 前端面原点/偏差 | 在若干已知参考点比较 `/api/geometry` 前端面原点与投影结果；若偏差系统方向一致可先核对中心/偏角，不要盲调软件 offset 补偿错误安装 | 若原点定义/封装尺寸与实物不符，记录并评估 `origin_mode`/尺寸；修改后旧实验几何快照不重算 |
+| 静态位置噪声/偏差 | 在 ROI 内选至少 7–9 个点（推荐覆盖 X：−2.5、0、+2.5 m，Y：1、2、3、4 m 中可行点；避开盲区）；静止参考靶（或站定的人，记录姿态）每点采 ≥60 s；保存原始 `frames.jsonl` | 统计每路局部/全局 x、y 误差均值、标准差、分距离/角度误差、漏检率、检测率；用于 `measurement_std_m` 与安装修正 |
+| 角度/距离范围 | 沿不同距离（1、2、3、4、6 m）与角度（0°、±30°、±55°附近）测；记录边界丢检 | 确认名义 6 m/±60° 是否满足现场；实际 FOV/盲区以实测为准，不把仿真当保证 |
+| 速度标定 | 让反射目标沿已知方向匀速远离/接近（例如直轨道或受控人行走，记录参考速度）；比较每路 `speed_m_s` 的符号、偏差、重复性、零速噪声；覆盖纯径向、纯切向、斜向 | 得到每路径向速度偏差 b_i 与标准差 σ_v,i；写入标定记录，按需设置 `tracking.radial_speed.measurement_std_m_s`，D 门限/权重需据此调整（当前 0.10 m/s 是占位） |
+| 双雷达一致性 | 同一静止/运动目标同时被 A/B 看见，比较两路投影到全局位置差、方位差、速度投影一致性；检查是否有明显固定偏差 | 作为融合半径 `fusion_radius_m`、是否需要 per-radar 修正、D 速度权重依据；偏差大先查安装/时钟/标定 |
+
+**速度标定注意**：LD2450 速度是每路相对视距的径向分量，cm/s 量化，正=远离、负=接近；纯切向运动径向≈0 是物理正常，不可据此判静止/无效。用直尺/轨道/标记物做参考或录制视频人工核对。所有标定结果写表：日期、固件、雷达序列号、点点位、样本数、均值/标准差/单位；原始数据保留。
+
+## 4. H65 摄像头接入与标定
+
+### 4.1 接入与端口
+
+```bash
+ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
+```
+
+- 只插 H65 后看新增的 `/dev/video*` 与 `/dev/v4l/by-id/usb-...`；把稳定的 `/dev/v4l/by-id/...` 写到 `camera.device`。当前配置的 `usb-H65_USB_CAMERA_H65_USB_CAMERA-video-index0` 是上一环境示例，必须按本机实际替换；缺 `/dev/v4l/by-id` 时用 `v4l2-ctl --list-devices`（如装了 v4l-utils）确认节点；不要盲填 `/dev/video19` 等 rpi 编解码节点。
+- 确认运行用户在 `video` 组（当前 wook 在 video 组）；`camera.enabled: true`。当前后端用 OpenCV V4L2 请求 `width=1280,height=720,fps=25,format=MJPG,buffer_size=4`；实际驱动可能协商成不同分辨率/帧率，以 `/api/camera/status` 的 `resolution/fps` 为准。
+- 启动后验证 `GET /api/camera/status`：`state=connected`、frames 增长、`age_s<1`、resolution 合理；浏览器打开 `/` 或直接访问 `/api/camera/stream` 看到 MJPEG；`POST /api/camera/capture` 返回 Photo，再取 `/api/captures/<id>` 可解码查看。手动抓拍在相机离线/过期时按设计返回 503，不写坏照片。抓拍/视频流目前只在页面打开时保持；这是运行机制。
+
+### 4.2 摄像头标定/部署验证项
+
+| 项目 | 方法 | 记录/用途 |
+|---|---|---|
+| 光轴/安装几何 | 把相机装到云台旋转轴上方/轴线上；在正前方已知距离（如 1 m、2 m、3 m）放置居中参考靶，调支架使靶心落在图像中心附近；对比雷达 0° 参考线与图像中心 | 记录光轴相对雷达/云台零位的水平、垂直偏差；当前没有自动相机标定代码，先机械调整并记录 |
+| 像素—方位对应 | 固定距离，把标记物沿水平圆弧移动多个角度（如 −30°、−15°、0°、15°、30°，确保在雷达 ROI 与画面内），记录图像像素列 u 与雷达全局/云台方位角；重复不同距离 | 拟合每米/像素或焦距/主点、水平 FOV、镜头畸变；用于后续相机—雷达对齐/抓拍定位；不要仅凭常见 FOV 假定 H65 参数 |
+| 视场覆盖/盲区 | 对比相机画面四角与两雷达并集/交集覆盖；记录目标在画面内但雷达丢失、或雷达有点但不在画面的区域 | 决定安装高度/俯仰/位置；当前不做自动融合目标识别 |
+| 时间差 | 同时看带毫秒显示/移动光源的相机画面与雷达 `timestamp_ns`，重复采样估计相机捕获时刻相对雷达软件时间偏移 | 记录偏移/抖动；后续抓拍关联目标时补偿 |
+| 图像质量/延迟 | 实际分辨率、帧率、整机 CPU/温度、网络 MJPEG 延迟；灯光/逆光/运动模糊 | 在 `camera.*` 记录最终配置；若需要手动曝光/对焦需评估扩展相机参数（当前代码仅设置宽高、FPS、FOURCC、缓冲、JPEG质量） |
+| 云台运动联动 | 手动 `/api/gimbal/aim` 不同方位后，看相机画面是否随云台转动、目标是否保持在预测画面区域；检查线缆不拉扯、限位不顶 | 记录可用水平范围、画面中心与云台行程映射；相机随云台转动的安装稳固性 |
+
+视频/图像仅是监控证据，不用于本阶段自动跟踪；真实相机参数和 FOV 需以实际镜头/标定结果记录。
+
+## 5. 云台 MCU 接入与标定
+
+### 5.1 先无实物验证，再接 MCU
+
+1. 无硬件时运行 `python -m unittest discover -s tests -v`；云台协议/舵机映射/PAN_SET/ACK/STOP 已通过 MATLAB 向量与 PTY 虚拟 MCU 测试。
+2. 可临时把 `gimbal.loopback` 设为 `true`（配置副本，不要提交到正式配置）启动：`GET /api/gimbal/status` 应 `connected/mode=loopback`；`POST /api/gimbal/aim {"bearing_deg":30,"hold_ms":1000}` 后 `frames_sent/acks_ok` 增长、`last_ack.ok=true`、`travel_deg` 按 180°/s 限速移动；`POST /api/gimbal/stop` 返回 `acked_type=2,ok=true`。该模式仅协议仿真，不驱动实物。
+3. 真实接线（**舵机先不装摆臂/空载限流**）：MCU 使用 MATLAB v4.2 自定义协议，建议 115200 8N1：`A5 5A 01 01 seq(LE2) 06 00 angle_cdeg(LE2) flags(bit0 enable) ttl_ms(LE2) 00 crc16(LE2)`；`STOP 0x02 LEN0`；`ACK 0x81 LEN4(acked_type,status,applied_cdeg)`；CRC-16/CCITT-FALSE 覆盖 VER..PAYLOAD。详细见 `docs/gimbal_serial.md` 与 MATLAB `docs/03_serial_protocol.md`。当前仓库不含 MCU 固件，MCU 必须先实现并验证该协议（含 CRC 错误/越界/未知类型响应、TTL 看门狗、上电中位/安全策略）。
+4. 接 MCU 后查看 `GET /api/gimbal/ports`：应列出 `/dev/ttyUSB*`/`ttyACM*` 与 by-id，两个雷达端口应 `excluded=true`。若仅剩唯一物理 USB 串口（MCU）自动选中 `state=selected`；若多个候选 `ambiguous`，把 MCU 的 `/dev/serial/by-id/...` 写入 `gimbal.port`，或在 `gimbal.port_hints` 填唯一可识别文本（例如厂商/型号/VID/PID/序列号片段）。识别不打开不写候选，不会向雷达发云台帧。确认 `GET /api/gimbal/status` 最终 `state=connected`、`port` 是期望设备、`mode=auto`（或 serial）。
+5. DTR/RTS：配置默认 `release_dtr/release_rts: true`、`boot_delay_s: 1.5`，按 MATLAB v4.2 先 DTR false→RTS false→清缓冲→等待 1.5 s→再清缓冲。若自制 MCU 的 DTR/RTS 接复位/BOOT 引脚不当，可能进 Boot/复位；先空载确认串口打开日志 `serial_open_trace`/`handshake_warning`，再按板卡调整。不要自动假定所有 USB 串口都是 MCU。
+
+### 5.2 舵机与协议标定项目
+
+| 标定项 | 方法与安全 | 需要记录的参数/结果 |
+|---|---|---|
+| PWM 端点/中位 | 空载/限流；MCU 分别以安全小步输出近似 0°/中位/最大行程，找不抖动、不顶机械限位范围；核对 MATLAB 默认 500/2500 µs、中位1500 µs 是否适合实际舵机 | 实际 `pwm_min_us/pwm_max_us`、行程端点、中心角度；**当前 Python 只算理论 `pwm_us` 不直接输出 PWM，MCU 固件的 PWM 标定必须与其一致**；将实际值同步到配置/固件 |
+| 行程范围与方向 | `aim` 小角度（±10°、±20°先试），观察镜头是否向命令方位（正=右）转；比较 `travel_deg` 与量角器/IMU读数；若反向检查 `direction`（+1/-1）并确认机械 | `servo_travel_deg`（默认270）、`center_travel_deg`（135）、`bearing_range_deg`（±135）、`direction`、实际机械限位（必要时缩小范围）；方向错先断电排查不能硬顶 |
+| 零位/轴心 | 目标0°应为全局+Y；把镜头正对前方标定0°；量出云台转轴相对雷达中心原点的 x/y 偏移 | `initial_travel_deg`/中位；云台轴心偏移（后续自动跟踪桥接需用；当前 `GimbalService` 只接受方位角，校正需在桥接层/机械对齐） |
+| 线性和回差 | 在安全范围取 −90、−60、−30、0、+30、+60、+90°（或实际可用范围）每个点停稳读角度，往返各多次 | 最大角度误差、回差/齿隙、死区、重复性；如需补偿在标定记录注明，当前软件不做非线性补偿 |
+| 限速/阶跃 | 从0°给+60°目标，记录实际行程随时间/ACK applied角度；检查每步≤18°（`max_rate_deg_s=180, control_hz=10`）且机械不剧烈冲击 | 实际最大角速度、稳定时间、超调/振荡；必要时减小 `max_rate_deg_s`（MCU 与上位机都应限速） |
+| TTL/失效保护 | 安全范围内发一次目标（`hold_ms` 短于持续发送），停止调用 `/api/gimbal/aim` 等租约过期，不再有 PAN_SET；确认 MCU 在 TTL=350 ms 后按约定回中/释放并置 link lost；发送 STOP 后确认禁用，下一次 enable PAN_SET 才恢复 | 实测 TTL 延迟/行为；若不符合必须修 MCU 固件再允许自动联动；注意当前 Python VirtualServo 不模拟 TTL 计时，实物 TTL 只能硬件验证 |
+| ACK/通信质量 | `/api/gimbal/status` 记录 frames_sent、acks_ok、ack_timeouts、protocol_errors、last_ack.latency_ms/attempt；连续跑≥5–10 min | 目标 ACK成功率100%、超时0/极少、延迟记录；若 timeout/CRC 错需查接线/地/波特率/固件，不盲目增大 retries；协议错误计入 `protocol_errors` |
+| 云台—相机—雷达联合 | 手动 aim 扫 −60°..+60°安全范围，在固定距离看画面目标位置与雷达方位一致性；用已知方位参考物记录 sys angle -> camera pixel -> radar angle | 联合偏差表；用于后续自动瞄准的轴心/零位校正。手动阶段不要开启无人监控自动控制 |
+
+## 6. 标定后需要写入配置/固件的参数清单
+
+| 配置/文件 | 参数 | 标定来源/说明 |
+|---|---|---|
+| `config.yaml` `geometry.*` | `center_distance_m`（实测优先）、`yaw_a_deg/yaw_b_deg`、`offset_a_x_m/offset_a_y_m/offset_b_x_m/offset_b_y_m`、`radar_a_length_m/radar_b_length_m`、可选宽度 | 卷尺/角度尺/静态点残差；`gap_m` 记实际边距；`origin_mode: front_center` 对应前端面原点，改尺寸/基准需版本记录旧实验不重算 |
+| `config.yaml` `radars[*].port` | 两个稳定 by-path/by-id | 必须与左右 A/B 对应；保持256000 |
+| `config.yaml` `camera.*` | `device`、宽高/FPS/MJPEG、质量 | `ls /dev/v4l/by-id/` 与实际协商；记录实际 resolution/fps |
+| `config.yaml` `gimbal.*` | `port/port_hints`、`servo_travel_deg/center_travel_deg/bearing_range_deg/direction/pwm_min_us/pwm_max_us/max_rate_deg_s/initial_travel_deg/ttl_ms/boot_delay_s/release_dtr/rts` | 舵机/机械/MCU实测；`lookahead_s=0.18`先作初始，后续用运动数据评估；`control_hz`、ACK timeout/retries据实调 |
+| `config.yaml` `tracking.*` | `measurement_std_m`（静态位置残差标准差）、`process_accel_std_m_s2`（运动加速度统计/调参）、`gate_chi2`、`fusion_radius_m`、`max_missed_frames`、`init_*`; `radial_speed.measurement_std_m_s`（径向速度标定残差）、`gate_chi2`、`min_range_m/max_abs_m_s` | 先 `algorithm: B` 采集标定数据；D 的速度方差/门限必须由实测确定，当前 0.10 m/s 等是占位。运行时切换 B/D 做消融对照；D 失败看 `fallback_steps/engine/fallback_reason` |
+| 舵机 MCU 固件 | TTL、PWM端点/中位、方向、限速、CRC/ACK状态码/限位 | 本仓库无固件源码；需按 `docs/gimbal_serial.md`/MATLAB `docs/03_serial_protocol.md` 在 MCU 中实现并记录版本 |
+
+标定完成后应更新本文档同目录的后续实测记录（日期/人员/版本/数据文件路径），不要只把结果口头记住。修改 `config.yaml` 后重启 `bash start.sh` 才生效。
+
+## 7. 验收检查表（每一项留记录）
+
+- [ ] `git status` 分支正确；备份配置；`pip check`、`npm run check`、`python -m unittest discover -s tests -v` 通过。
+- [ ] 两路雷达均 `connected`，各自帧率/字节持续增长、skipped 稳定、raw_frame 30B、无目标帧 target_count=0 正常；A/B 左右和正负方向正确。
+- [ ] 至少 7–9 个静态参考点、每点 ≥60 s 原始数据保存；记录位置均值误差/标准差/漏检率；安装测量值已写 `geometry` 并复测 `/api/geometry`。
+- [ ] 已知速度径向远离/接近/切向测试完成；记录每路速度符号、偏差、标准差、零速噪声及 D 参数来源（未标定不得启用未经确认的强速度权重）。
+- [ ] H65 在 `/dev/v4l/by-id` 被识别，`/api/camera/status` connected 且 Resolution/FPS 正常；stream 可见、手动 capture 得到可解码 JPEG；机械光轴/像素-角度/FOV/时间差记录完成。
+- [ ] 云台先 loopback→PTY/单元测试→空载真 MCU：`/api/gimbal/ports` 雷达排除、MCU selected 或显式 hint 正确；`state=connected`；ACK 成功率/延迟记录；STOP/TTL回中/重新使能符合；行程/PWM/中位/方向/回差/限速在安全范围确认。
+- [ ] B 基线先跑通并记录；D 切换后 `effective_engine` 多数为 D，速度缺失/异常时 `B_fallback` 可见且位置结果合理；对比 B/D 位置、速度、0.18s预测误差/航迹连续性，选定的 `measurement_std_m`、`radial_speed.measurement_std_m_s` 等写入配置并记入标定记录。
+- [ ] 未解决项明确（例如相机未标定、云台 TTL 未实测、D 权重未定）时，不要把自动联动/自动部署当成已验收；保持 B 或只用手动 `/api/gimbal/aim`。

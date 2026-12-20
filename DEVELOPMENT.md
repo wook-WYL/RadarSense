@@ -4,7 +4,7 @@
 
 本文描述当前 P5-A。需要改代码时先按[文件索引](#工程目录与模块职责)找入口。准备对接云台时先读[空间定义](#双雷达统一坐标系)和[控制接入建议](#舵机及控制模块二次开发)。规划内容均单独标明。
 
-> **阶段二更新（2026-12-20）**：下文是 P5-A 基线说明。新增的 MATLAB 兼容云台协议、`/api/gimbal/*`、Linux 串口自动识别见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)；`backend/geometry.py` 已支持 MATLAB 推荐基准的 `origin_mode: front_center`（44×15 mm 封装、前端面原点）及可选 `reference`/宽度字段，实物安装仍需验证；跟踪方案选型见 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。下文“当前无云台实现”“旧几何/旧配置”等段落仅代表基线历史。
+> **阶段二更新（2026-12-20）**：下文是 P5-A 基线说明。新增的 MATLAB 兼容云台协议、`/api/gimbal/*`、Linux 串口自动识别见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)；`backend/geometry.py` 已支持 MATLAB 推荐基准的 `origin_mode: front_center`（44×15 mm 封装、前端面原点）及可选 `reference`/宽度字段，实物安装仍需验证；跟踪方案选型见 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)；B/D 跟踪已实现（`backend/tracking/`，默认 B、可切 D、D 可逐帧回退 B），见 [docs/tracking.md](./docs/tracking.md)；实物部署与标定见 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。下文“当前无云台实现”“旧几何/旧配置”等段落仅代表基线历史。
 
 **目录**
 
