@@ -160,3 +160,16 @@ ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
 - [ ] **供电（2026-12-21新增，优先）**：`vcgencmd get_throttled` 无欠压/节流位（观察值0x50000表示已发生欠压+节流），`dmesg`无新Undervoltage，连续运行/舵机动作/重启后SSH与8100稳定；舵机独立电源共地；未解决前不无人值守自动跟随。
 - [ ] **前端融合位置（2026-12-21新增）**：浏览器刷新加载新dist；实时统一图显示紫色菱形 `data-fused`（`/ws/tracking`），悬停有X/Y/速度/预测/来源；`used_radars`含A/B时“融合 A+B”，单路/coasting时“融合位置”（虚线/半透明）；Replay不显示；同目标两路投影差≤350mm才融合，不强行平均不同目标。
 - [ ] **自动跟随（2026-12-21新增）**：`GET /api/gimbal/follow`为active且 `/api/gimbal/status` frames_sent≈acks_ok、travel随预测方位变化；`POST /api/gimbal/follow {"enabled":false}`后最后命令stop且frames_sent冻结；`{"enabled":true}`恢复；手动aim/stop会暂停自动；无track/过期/云台离线不发送并清目标；云台转轴 `center_x_m/y_m` 已标定；供电稳定后做限位/急停/长时验证。
+
+## 8. 2026-12-21 后续：单目标/多目标与槽位换位、AB抖动现场问题记录
+
+> 当天现场反馈与全部硬件调试证据统一记录在 [HARDWARE_DEBUG_LOG.md](./HARDWARE_DEBUG_LOG.md)：P0树莓派欠压/重启，P1 CH340/ttyUSB编号重启变化，P2下位机STOP/PAN_SET ACK验证及Pi缺桥接根因，P3同雷达多槽重复/AB融合抖动，P4同目标A/B投影差约1.55m未闭环。此处只列部署/验收补充。
+
+- **默认单目标**：`tracking.target_mode:single`；每次融合每雷达最多一个观测（旧版实机出现 `used_radars=['A','A']` 的同雷达重复平均，已被禁止）；初始化/重捕 `prefer_dual_radar:true` 优先A+B互证，再按 `init_focus_m=(0,3)m`；锁定后按位置门限连续跟踪，slot编号不是身份。验收：目标缓动从B的slot1→slot2应不换航迹；快速换位超出旧门时应在 `reacquire_after_missed_frames:3` (10Hz≈0.3s)内重捕，看 `latest.reinitialized=true,details.reacquired=true`、镜头及时跟随；纯遮挡无观测仍coast到10帧后lost。持续被实测的旧B1鬼影纯雷达无法判真，若现场仍有需先查几何/反射或用多目标模式观察，不能声称已解决。
+- **多目标可选/实验**：`config.yaml tracking.target_mode:single|multi,max_tracks:3` 或 `POST /api/tracking/mode {"mode":"single"|"multi"}`（运行时切换不落盘、清空航迹重新初始化，可能短暂停止/重捕；重启回single）；只支持内置B/D。multi由`multi.py`管理多条独立航迹：逐雷达一对一贪心最近邻+马氏门限，未匹配观测优先跨雷达配对生成新轨，350mm内已有航迹的重复同雷达槽不另建轨；`latest.tracks`返回全部、每条稳定track_id，顶层latest为primary，旧primary只coasting而其他在测时立即交接。前端底栏“目标”下拉/紫色菱形按tracks画多点标#ID；实机运行时切multi得到`track_count=1`（当时现场仅一条航迹）、切回single正常。**限制：轻量GNN/贪心，非JPDA/MHT；交叉、遮挡、相距<350mm、持续鬼影可能串号/合并；无新轨M-of-N确认，默认不用于自动舵机。**
+- **AB融合抖动**：禁止同雷达多槽平均+优先A+B+3帧重捕；`tracking.gimbal_follow` 新 `smoothing_alpha:0.35, deadband_deg:0.5, reset_jump_deg:30.0` 方位低通/死区/大跳重置；状态 `last_raw_bearing_deg` 对比 `last_bearing_deg`；丢失/过期/离线/暂停清滤波。单元测试通过；12:57–12:58连续8s/81个更新全部A+B `used_measurements=2`，raw方位差分RMS0.528°/max1.692°→平滑输出RMS0.464°/max1.187°，travel差分RMS0.495°；目标同期在移动（raw约17.8°→13.9°→21.6°）故非纯噪声，需在A/B几何一致（历史曾差约1.55m）后按静止/匀速分段做最终现场验收；不要为融合放宽门限。
+- **前端验收更新**：刷新新dist后底栏“自动联动”开关已接线，点击改变真实`gimbal_follow.enabled`并POST `/api/gimbal/follow`；“目标 单目标/多目标”下拉调用`POST /api/tracking/mode`；多目标时紫色菱形多枚带#id。云台手动aim/stop仍会暂停自动跟随，需开关/API恢复。
+- [ ] **单目标/槽位重捕验收**：一个人从B1槽位运动/换到B2槽（再走到A/B交界）记录原始帧与track；检查 `used_measurements≤2`、`used_radars`无重复、`slot`改名不变ID、快速换位3帧内`reacquired`、云台不再长时间停B1；若持续鬼影记录其slot/位置并先校几何或切multi观察。
+- [ ] **多目标模式验收（可选实验）**：两个相距>350mm且朝不同方向移动的目标，在multi下`latest.tracks`各自稳定track_id、位置/速度；检查交叉/遮挡/近距时的限制并记录；验收后切回single；不要把multi作为默认自动舵机验收。
+- [ ] **AB抖动现场验收**：同目标真实A+B且`used_radars=['A','B']`，记录 `last_raw_bearing_deg/last_bearing_deg/travel_deg/frames_sent` 一段静止与匀速移动，比较平滑前后方位变化/舵机小幅反向量；若仍抖按日志调 `measurement_std_m/process_accel_std_m_s2/smoothing_alpha` 并记录依据，不预设已清零。
+- [ ] **供电与几何仍优先**：`vcgencmd get_throttled`历史0x50000、dmesg曾多次Undervoltage/多次重启；A/B同目标投影差约1.55m（某次双侧各1目标样本）未排查，先完成P0/P4再评价融合准确性与抖动。

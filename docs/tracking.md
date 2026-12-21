@@ -1,6 +1,6 @@
 # 可插拔目标跟踪：B 基线、D 速度辅助与运行时切换
 
-本轮实现了跟踪方案对比文档中推荐的 **B（纯位置 CV-Kalman 基线）** 与 **D（径向速度辅助 CV-EKF）**。默认配置使用稳妥的 B；D 的每个速度更新都可单独失败并回退到 B 后验，可通过配置或运行时 API 在 B/D 间切换。当前仍是**单主目标**跟踪，不包含多目标数据关联。2026-12-21 已新增：`/ws/tracking` 实时推送与前端紫色菱形融合/跟踪位置；独立 `backend/gimbal_follow.py` 桥接已默认用 `TrackResult.predicted_*` 自动驱动云台（可暂停/恢复，手动aim/stop会暂停它）；详见本文§6。
+本轮实现了跟踪方案对比文档中推荐的 **B（纯位置 CV-Kalman 基线）** 与 **D（径向速度辅助 CV-EKF）**。默认配置使用稳妥的 B；D 的每个速度更新都可单独失败并回退到 B 后验，可通过配置或运行时 API 在 B/D 间切换。当前仍是**单主目标**跟踪，不包含多目标数据关联。2026-12-21 已新增：`/ws/tracking` 实时推送与前端紫色菱形融合/跟踪位置；独立 `backend/gimbal_follow.py` 桥接已默认用 `TrackResult.predicted_*` 自动驱动云台（可暂停/恢复，手动aim/stop会暂停它）；详见本文§6。**同日后续**：默认严格单目标/每雷达≤1观测/优先双雷达/3帧重捕、可选实验多目标模式(`target_mode`)与前端开关、桥接方位平滑；旧多槽混均/槽位换位/抖动问题分析与限制见§7，硬件证据见 `HARDWARE_DEBUG_LOG.md`。
 
 ## 1. 分层与可替换性
 
@@ -131,11 +131,34 @@ tracking:
 
 - `backend/gimbal_follow.py`：`GimbalFollowConfig.from_mapping` 校验 `tracking.gimbal_follow`：enabled(bool, 当前 config 为true)、center_x_m/center_y_m(m,默认0=全局原点/云台转轴名义位置，实物需标定)、rate_hz20、hold_ms300、max_track_age_s0.5。桥接线程不属于跟踪算法/云台协议层，只调用二者的公开接口。
 - 每 tick：gimbal端口不存在→清目标停发(`gimbal_unavailable`)；tracking非running/无latest→`no_track`；latest未初始化或状态非tracking/coasting→`tracking_lost`+clear_target；last_update_age_s>max→`stale_track`+clear_target；否则取predicted_x/y（缺失用x/y），有限性检查，`bearing=degrees(atan2(px-center_x,py-center_y))`，`set_target_bearing(bearing,hold_ms=300)`刷新租约，最后状态`active`，记录last_bearing_deg/last_input_x_m/last_input_y_m/commands/last_action_age_s。云台服务再按10Hz、180°/s限速、TTL350ms发送PAN_SET并等ACK。
-- `GET /api/gimbal/follow` 状态；`POST /api/gimbal/follow {"enabled":true|false}` 恢复/暂停；false时pause→clear_target→gimbal.request_stop()发STOP；`/api/gimbal/aim`和`/api/gimbal/stop`先pause自动跟随，再次POST true恢复；`/api/status`有`gimbal_follow`摘要。前端原自动联动按钮仍未接线；后端按配置默认自动运行。安全停止不发心跳即可靠TTL，但为立即禁用用POST follow false。
+- `GET /api/gimbal/follow` 状态；`POST /api/gimbal/follow {"enabled":true|false}` 恢复/暂停；false时pause→clear_target→gimbal.request_stop()发STOP；`/api/gimbal/aim`和`/api/gimbal/stop`先pause自动跟随，再次POST true恢复；`/api/status`有`gimbal_follow`摘要。**2026-12-21后续**：前端底栏“自动联动”开关已接线（真实enabled→POST follow），并可暂停/恢复；安全停止不发心跳靠TTL，但立即禁用用POST follow false。
 - **实机诊断**：真实STOP ACK正确；PAN_SET/PAN ACK 20/20（10–12ms、0超时/0协议错）；开启桥接后`gimbal_follow.state=active`，`last_bearing_deg`与`travel_deg`随有效track变化且`frames_sent==acks_ok`；POST follow false后最后命令STOP、frames_sent稳定不增，再true恢复。结论：此前“不联动”是Pi侧缺少桥接代码（本轮已实现），不是下位机问题。**Pi供电**：同期 `vcgencmd get_throttled=0x50000`、dmesg多次Undervoltage、多次重启/掉线，须先修供电/舵机独立电源，否则任何联动都会中断。
 
 
-## 7. 测试
+## 7. 后续（2026-12-21）：严格单目标、可选多目标、槽位换位重捕与AB抖动
+
+### 7.1 默认单目标与目标选择规则
+
+- 旧逻辑审计：单一CV状态并非多目标输出；初始化/更新取焦点或预测最近种子后，把350mm内**全部**观测等权平均，确实可能包含同一雷达多个slot（实机曾输出 `used_radars=['A','A']`, `used_measurements=2`）。因此旧版不是严格“选最准/融合优”;同雷达多槽不是双雷达融合，会人为R_eff=R/m、拉偏均值并抖动。
+- 当前默认 `tracking.target_mode: single`。`CVKalmanConfig` 增 `prefer_dual_radar:true`、`reacquire_after_missed_frames:3`。`_cluster_around_seed(seed,candidates)` 只保留种子和每个**其他雷达**距种子最近且在 `fusion_radius_m=.35` 内的一个观测；同一雷达的其他slot不进簇。故每次融合 `used_measurements≤2` 且 `used_radars` 不重复。
+- `_initial_cluster` 在prefer_dual时枚举候选簇，按 `(-支持雷达数, 中心到init_focus距离, index)` 排序：A+B双雷达互证优先于单雷达近焦点鬼影；同支持度取焦点最近。`prefer_dual_radar:false`回退旧焦点优先但仍每雷达≤1。锁定后的update仍用预测马氏门限/最小d²种子，只在该种子周围按每雷达≤1组簇；不再取所有同雷达点。`details.engine`/`used_radars/used_measurements/mahalanobis_d2`含义不变（MATLAB数值参考序列使用A+B/单A，仍通过）。
+- **slot不是身份**：Observation.slot从不用于状态/ID；连续位置在旧门内时slot1→slot2也照常更新。快速位置跳变全部被旧门拒绝时，连续missed达到 `reacquire_after_missed_frames=3`（10Hz≈0.3s）且有观测 → `_initial_cluster`在新位置立即重捕，`reinitialized=true,updated=true,status=tracking`，丢弃旧速度/协方差，`details.reacquired=true,details.reacquire_missed_frames=3`；0关闭此快速重捕保留旧10帧coasting。看不到任何目标时仍按max_missed_frames=10 coast后lost。
+- 限制：初始化选的是双雷达一致/焦点候选，不是“人体检测”。若旧B1鬼影持续被同雷达实测（missed保持0），纯位置无法知道真人已换到B2；需先查几何/反射或切multi看所有航迹，后续可加人工选择/相机确认。不能把此情形宣称已完全解决。
+
+### 7.2 多目标实验开关
+
+- `config.yaml`: `tracking.target_mode: single`（默认）/`multi`（实验），`max_tracks:3`；`POST /api/tracking/mode {"mode":"single"|"multi"}`→`TrackingService.set_target_mode`（校验，重建当前B/D核心为空，清pending/latest/last_step/revision++，state=waiting；不写回配置，重启回config；切换会短暂清跟踪，现场云台可能停/重捕）。只支持内置B/D；multi下切自定义算法422。`status/live_snapshot`均增 `target_mode`。
+- `backend/tracking/multi.py` `MultiTargetTracker(config,factory,algorithm_name)` 包装多个独立B/D `_Slot`。预测 `core._predict_state(dt)`，逐雷达把该雷达观测对航迹按 `(d²,track_id,index)` 贪心一对一分配（每雷达到每航迹≤1），各航迹 `core.update(assigned,dt)` 或空coast；未匹配观测 `_pairs`优先跨雷达配成种子簇（同雷达不配对），排除与现有航迹当前位置≤fusion_radius的重复点后最多生成max_tracks条新轨（无额外M-of-N确认）。track_id稳定递增，reset归1。
+- `TrackResult`新字段 `track_id: int|None`、`tracks: list[TrackResult]`；single为None/[]；multi顶层是primary（primary和nested字段复制，nested `tracks=[]`防递归）；`latest.tracks`每条含id/used_radars/engine等。旧primary仅coasting而其他航迹tracking时primary交给在测航迹，防止multi仍指旧滑行点；仍无有效track则lost。
+- 实验限制：轻量GNN/贪心，不是JPDA/MHT/全局最优；交叉/遮挡/间距<.35m/持续多槽鬼影可能串号/合并；可能立刻成新轨；默认不用于自动云台。实机运行时切multi曾 `track_count=1`（现场只一条航迹），之后切回single恢复。前端单目标只画主点；multi画 `latest.tracks`多个紫菱形并标 `#track_id`；底栏“目标”下拉。
+
+### 7.3 AB融合抖动抑制
+
+- 代码审计原因：同雷达重复平均（旧实测A+A）、每步0/1/2路观测参与导致R/m和Kalman增益变化、速度预测噪声由20Hz桥接→10Hz PAN_SET/180°/s限速放大。另有A/B同目标投影一致性未标定（见调试日志P4），不能用调大融合半径掩盖。
+- 修复：单目标每雷达≤1+优先双雷达+3帧快速重捕；桥接 `GimbalFollowConfig` 增 `smoothing_alpha:0.35`（0.05..1，1关低通）、`deadband_deg:.5`（≤死区保持但仍刷新租约）、`reset_jump_deg:30`（raw相对已平滑短差≥该值直接重置避免慢扫）。`_smooth`角度wrap；目标丢失/过期/云台离线/暂停清平滑状态，恢复首帧直接用新raw；状态增 `last_raw_bearing_deg`（实际发 `last_bearing_deg`），参数进`gimbal_follow`配置/status。底层GimbalService限速/TTL/ACK不变。
+- 测试：`tests/test_follow_smoothing.py`覆盖低通、死区、大跳重置、丢失重置、配置校验；`tests/test_target_modes.py`覆盖双目标稳定ID/槽改名/旧primary coasting交接/3帧重捕/模式API；`tests/test_tracking.py`更新每雷达去重/双雷达优先/快速重捕测试。**后续实机补测**：12:57–12:58连续8s共81个更新全部 `used_radars`同时含A+B、`used_measurements=2`；raw方位一阶差分RMS0.528°/max1.692°→平滑输出RMS0.464°/max1.187°，同期travel差分RMS0.495°；该段目标raw约17.8°→13.9°→21.6°含真实运动而非纯噪声，不能宣称抖动完全消除，但说明AB融合/平滑真实生效。仍需在A/B几何一致（历史P4曾差1.55m）且静止/匀速分段下做最终量化，不能把单测当现场清零证明；监控 `last_raw_bearing_deg→last_bearing_deg→travel_deg`。
+
+## 8. 测试
 
 `python -m unittest discover -s tests -v`（Linux 树莓派 venv，无硬件）：
 

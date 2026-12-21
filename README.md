@@ -4,7 +4,7 @@
 
 **第一次部署或准备答辩**请读 [用户使用手册](./USER_GUIDE.md)。**修改代码或对接控制模块**请读 [开发与二次开发文档](./DEVELOPMENT.md)。
 
-> **当前分支增量说明（2026-12-20）**：本文保留主分支原有章节和 P5-A 说明，只在原文上追加/标注分支改动。当前分支已实现 MATLAB v4.2 推荐名义安装几何、兼容云台协议与 Linux 串口自动识别（含物理掉线降级）、B/D 可插拔目标跟踪；新接口/配置见文末“当前分支新增与修改”及 [云台串口说明](./docs/gimbal_serial.md)、[可插拔跟踪](./docs/tracking.md)、[实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)。**2026-12-21 增量**：已加入前端紫色菱形融合/跟踪位置（`/ws/tracking`）和独立的跟踪→云台自动跟随桥接（`tracking.gimbal_follow`、`/api/gimbal/follow`，手动 aim/stop 会暂停它）；并实测到真实硬件可联动、树莓派存在欠压/重启告警，详见文末和部署文档。
+> **当前分支增量说明（2026-12-20）**：本文保留主分支原有章节和 P5-A 说明，只在原文上追加/标注分支改动。当前分支已实现 MATLAB v4.2 推荐名义安装几何、兼容云台协议与 Linux 串口自动识别（含物理掉线降级）、B/D 可插拔目标跟踪；新接口/配置见文末“当前分支新增与修改”及 [云台串口说明](./docs/gimbal_serial.md)、[可插拔跟踪](./docs/tracking.md)、[实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)。**2026-12-21 增量**：已加入前端紫色菱形融合/跟踪位置（`/ws/tracking`）和独立的跟踪→云台自动跟随桥接（`tracking.gimbal_follow`、`/api/gimbal/follow`，手动 aim/stop 会暂停它）；并实测到真实硬件可联动、树莓派存在欠压/重启告警，详见文末和部署文档。 **同日后续增量**：默认改为严格的单目标主航迹（每次融合每雷达至多1个观测，优先A+B互证，位置连续而非slot身份，丢失目标3帧重捕获）；新增可选/实验多目标模式与前端底栏“单目标/多目标”切换；自动联动/暂停开关也已接到前端；云台跟随方位增加低通+死区以抑制AB融合/速度预测抖动。现场硬件问题、证据、限制与验证全部记入 [硬件在环调试日志](./docs/HARDWARE_DEBUG_LOG.md)。
 
 **目录**
 
@@ -112,7 +112,7 @@ yaw_b_deg: 0.0
 
 ### 1. 运行状态与测试
 
-- `server.host: 0.0.0.0`、`port: 8100`（当前 eth0 192.168.137.191）；`RADARSENSE_CONFIG` 仍可指定完整替代配置。实际 venv Python 3.13.5、Node v20.19.2；`pip check`、`npm run check`、`npm run build` 均通过。无硬件/回环 `python -m unittest discover -s tests -v` 当前 **44 项通过**（新增自动跟随桥接/暂停恢复/track丢失回退与跟踪 live snapshot 测试）。
+- `server.host: 0.0.0.0`、`port: 8100`（当前 eth0 192.168.137.191）；`RADARSENSE_CONFIG` 仍可指定完整替代配置。实际 venv Python 3.13.5、Node v20.19.2；`pip check`、`npm run check`、`npm run build` 均通过。无硬件/回环 `python -m unittest discover -s tests -v` 当前 **59 项通过**（含自动跟随、live snapshot、单目标去重/优先双雷达/3帧重捕/槽位改名、多目标航迹与模式切换、方位平滑/死区测试）。
 - 当前 `config.yaml`：`gimbal.enabled: true, port: auto, baudrate: 115200, loopback: false`；`tracking.enabled: true, algorithm: B`；完整默认值见配置文件与 [DEVELOPMENT.md](./DEVELOPMENT.md)。
 
 ### 2. 云台、串口自动识别与掉线修复
@@ -133,7 +133,17 @@ yaw_b_deg: 0.0
 - **前端融合位置（2026-12-21）**：`types.ts`增 `TrackResult/TrackLive`；`api.ts`增 `listenTracking`（自动重连）；`Monitor.useLive`仅实时模式订阅；`Radar.Unified`在SVG上绘制紫色菱形 `data-fused` 标记，位置取 `TrackResult.x_m/y_m`（跟踪器估计），tooltip含X/Y/速度/0.18s预测/`used_radars`/量测数/算法/engine。`used_radars`同时含A/B时标签“融合 A+B”，单路或coasting显示“融合位置”（coasting虚线半透明）；`spaceKey`图例新增紫色菱形“融合位置”。**融合只在通过位置门限且350mm聚类内的观测等权平均/滤波；A/B各自不同目标或相距超阈值不会强行平均。** Replay不订阅实时tracking也不画融合点。实时 `/ws/radar`帧格式、历史/CSV schema不变。
 - 配置：`tracking.rate_hz:10, poll_hz:50, max_frame_age_s:.5, lookahead_s:.18, process_accel_std_m_s2:.3, measurement_std_m:.055, gate_chi2:13.816, fusion_radius_m:.35, init_velocity_std_m_s:.9, init_focus_x_m:0, init_focus_y_m:3.0, max_missed_frames:10`；`radial_speed.enabled:true, measurement_std_m_s:.10, gate_chi2:9.0, min_range_m:.2, max_abs_m_s:10.0`。
 
+### 3.1 单目标稳定性、单/多目标切换与抖动抑制（2026-12-21 后续）
+
+- **旧逻辑问题**：旧B/D只有一个主航迹，但聚类会把同一雷达多个槽（实测出现过 `used_radars=['A','A']`）一起等权平均；它并不是严格“选一个最准的”，也可能被同雷达鬼影/重复点拉偏；slot编号变化/快速移位超出旧门限时，只能coasting旧B1位置到最长1s。
+- **默认严格单目标 `tracking.target_mode: single`**：每次融合**每雷达最多一个观测**；初始化/重捕按 `prefer_dual_radar:true` 优先A+B两路互证簇，同等支持度再用 `init_focus_m=(0,3)`；然后按预测位置门限连续锁定，不把slot号当身份。非主目标不输出为紫色航迹，也不参与主航迹融合（原始A/B点照常显示）。
+- **槽位变化/换位重捕**：`reacquire_after_missed_frames:3`（10Hz≈0.3s）。连续3个update有观测但全在旧位置门外→丢弃旧状态/速度，按最新可信候选重捕并标记 `reinitialized=true, details.reacquired=true`；缓慢连续运动在旧门内则正常更新，slot改名不影响。若旧位置鬼影持续被同雷达实测，纯雷达无法判定真人已换位，此限制已写入调试日志，需几何/多目标观察/后续人工或相机确认。
+- **可选多目标（实验）**：`tracking.target_mode: multi` / `max_tracks:3`，`POST /api/tracking/mode {"mode":"single"|"multi"}` 运行时切换（不写回配置；切换重建航迹）；新增 `backend/tracking/multi.py` 管理多条独立B/D航迹，逐雷达一对一贪心最近邻分配+马氏门限，未解释观测优先按A+B配对生成新航迹，与已有航迹350mm内重复点不重复建轨；`TrackResult.tracks` 返回全部航迹（稳定 `track_id`），旧primary只coasting而其他航迹在测时立即交接primary。前端底栏“目标 单目标/多目标”下拉；多目标模式紫色菱形画 `latest.tracks` 并标 `#track_id`。实验限制：非JPDA/MHT，交叉/遮挡/近距/持续鬼影可能串号或合并，默认不启用。
+- **抖动抑制**：同雷达重复平均、0/1/2路观测交替的R权重/增益跳变、预测速度噪声被20Hz桥接放大是主因。修复：每雷达≤1观测+优先A+B+3帧重捕；`tracking.gimbal_follow` 新增 `smoothing_alpha:0.35`（方位一阶低通）、`deadband_deg:0.5`（小变化保持）、`reset_jump_deg:30`（大跳/重捕直接重置避免慢扫）；状态新增 `last_raw_bearing_deg` 可比较平滑前后。`smoothing_alpha:1.0/deadband:0` 可关闭平滑。
+- **UI**：底栏“自动联动”开关已接线（`POST /api/gimbal/follow`，显示真实 `gimbal_follow.enabled`）；“目标 单目标/多目标”下拉调用 `/api/tracking/mode`。页面需刷新加载新dist（`index-DjtJuCjc.js`/`index-BrZeUpEY.css`）。API查询：`GET /api/tracking/status` 的 `target_mode/latest.used_radars/used_measurements/reinitialized/details.tracks`；`GET /api/gimbal/follow` 的 `last_bearing_deg/last_raw_bearing_deg`。
+- **实机备注（12:57–12:58补测）**：新代码下连续采样8s、81个更新全部为 `used_radars`同时含A/B且 `used_measurements=2`（single模式 `latest.tracks=[]`）；方位原始值一阶差分RMS=0.528°/更新、最大1.692°，桥接平滑输出RMS=0.464°、最大1.187°（约降12%/30%，同期0.18s预测的travel差分RMS=0.495°）。该段目标本身在缓慢移动（raw约17.8°→13.9°→21.6°），不是纯噪声实验，不能据此宣称抖动已完全消除；但证明A+B融合/平滑链路真实在跑，且输出比raw更稳。仍建议先核对A/B同目标投影一致性（历史曾有约1.55m差，见日志P4）和供电，再按日志做静止/匀速分段量化验收。
+
 ### 4. 文档与边界
 
-- 详细文档：[云台串口与自动识别](./docs/gimbal_serial.md) · [可插拔跟踪 B/D 与切换/注册](./docs/tracking.md) · [雷达/摄像头/云台实物部署与标定操作](./docs/DEPLOYMENT_AND_CALIBRATION.md) · [跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md) · [阶段一接管评估历史快照](./RADARSENSE_PROJECT_ASSESSMENT.md)。
-- 当前仍未完成：PWM/限位/TTL等完整实物标定、几何/速度实际标定、多目标关联/去重、自动报警、自动抓拍准确率；前端原“自动联动”按钮仍未接线（后端桥接已自动跟随，控制用 `/api/gimbal/follow` 或手动 aim/stop 暂停）；`alarm` 仍为 disabled 占位；`/api/geometry` 的 range/FOV 6m/±60°仍是名义显示。**树莓派欠压/重启和舵机独立供电必须先按部署文档处理。**所有参数改动/实物验证请记录到部署标定文档，不要以名义值当实测。
+- 详细文档：[云台串口与自动识别](./docs/gimbal_serial.md) · [可插拔跟踪 B/D 与切换/注册](./docs/tracking.md) · [雷达/摄像头/云台实物部署与标定操作](./docs/DEPLOYMENT_AND_CALIBRATION.md) · [跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md) · [阶段一接管评估历史快照](./RADARSENSE_PROJECT_ASSESSMENT.md) · [硬件在环调试日志](./docs/HARDWARE_DEBUG_LOG.md)。
+- 当前仍未完成：PWM/限位/TTL等完整实物标定、几何/速度实际标定、多目标关联/去重、自动报警、自动抓拍准确率；前端“自动联动”开关和“目标 单目标/多目标”下拉已接线（实时模式）；`alarm` 仍为 disabled 占位；`/api/geometry` 的 range/FOV 6m/±60°仍是名义显示。**树莓派欠压/重启和舵机独立供电必须先按部署文档/调试日志处理；默认单目标已实现但持续鬼影与A/B几何不一致仍未闭环。**所有参数改动/实物验证请记录到部署标定文档，不要以名义值当实测。
