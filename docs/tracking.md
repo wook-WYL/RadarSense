@@ -1,6 +1,6 @@
 # 可插拔目标跟踪：B 基线、D 速度辅助与运行时切换
 
-本轮实现了跟踪方案对比文档中推荐的 **B（纯位置 CV-Kalman 基线）** 与 **D（径向速度辅助 CV-EKF）**。默认配置使用稳妥的 B；D 的每个速度更新都可单独失败并回退到 B 后验，可通过配置或运行时 API 在 B/D 间切换。当前仍是**单主目标**跟踪，不包含多目标数据关联，也不自动驱动云台（云台仍由 `/api/gimbal/aim` 手动目标控制；后续可在独立桥接层接入 `TrackResult.predicted_*`）。
+本轮实现了跟踪方案对比文档中推荐的 **B（纯位置 CV-Kalman 基线）** 与 **D（径向速度辅助 CV-EKF）**。默认配置使用稳妥的 B；D 的每个速度更新都可单独失败并回退到 B 后验，可通过配置或运行时 API 在 B/D 间切换。当前仍是**单主目标**跟踪，不包含多目标数据关联。2026-12-21 已新增：`/ws/tracking` 实时推送与前端紫色菱形融合/跟踪位置；独立 `backend/gimbal_follow.py` 桥接已默认用 `TrackResult.predicted_*` 自动驱动云台（可暂停/恢复，手动aim/stop会暂停它）；详见本文§6。
 
 ## 1. 分层与可替换性
 
@@ -116,9 +116,26 @@ tracking:
   - `GET /api/tracking/status`：state、enabled、runnable、algorithm、available_algorithms、rate_hz、poll_hz、lookahead_s、radial_speed_enabled、steps、observations、frames_seen、fallback_steps、last_error、last_update_age_s、effective_engine、latest（完整 TrackResult 含 details）、parameters。
   - `POST /api/tracking/algorithm`、`POST /api/tracking/reset` 如上。
   - `/api/status` 顶层增加 `tracking` 子对象；原 `/api/radar/latest`、`/ws/radar`、`/api/geometry`、存储/回放格式不变，前端现有代码不受影响。
-- 跟踪线程独立于雷达读取/相机/云台线程；算法计算不在 `Store.lock`、`Radar.acquire` 或 WebSocket 循环中执行。当前没有自动把 TrackResult 送入云台；未来在单独桥接层里读取预测点并调用 `GimbalService.set_target_bearing` 即可，跟踪算法无需修改。
+- 跟踪线程独立于雷达读取/相机/云台线程；算法计算不在 `Store.lock`、`Radar.acquire` 或 WebSocket 循环中执行。**2026-12-21**：独立 `backend/gimbal_follow.py`（`GimbalFollowBridge`）读取 `TrackingService.live_snapshot()` 预测点并调用 `GimbalService.set_target_bearing`，算法仍不感知云台；详见§6。
 
-## 6. 测试
+## 6. 实时融合位置显示与自动云台跟随（2026-12-21）
+
+### 7.1 前端紫色菱形：融合/跟踪位置
+
+- `TrackingService.status()`/`live_snapshot()` 新增 `revision`（每次算法 update、`set_algorithm`、`reset` 递增）；新增 `WS /ws/tracking`，每 revision 发送 `{type:"tracking",revision,state,algorithm,available_algorithms,lookahead_s,effective_engine,steps,observations,fallback_steps,last_error,last_update_age_s,latest(TrackResult|null)}`。前端 `api.listenTracking` 自动重连；`useLive` 仅实时模式订阅并 `setTracking`，组件卸载/切Replay关闭。
+- `Radar.tsx` 的 `Unified` 在统一图叠加紫色菱形 `data-fused`：坐标=`latest.x_m * scale, -latest.y_m*scale`（跟踪器状态估计，非直接把两个原始点算中点）；仅当 `latest.initialized` 且 x/y 有限才显示；`coasting` 时虚线外圈+半透明；title显示X/Y/速度/0.18s预测/`used_radars`/`used_measurements`/算法/details.engine。`used_radars`同时包含A和B时标签显示“融合 A+B”，单路更新/coasting显示“融合位置”；图例 `spaceKey` 增加紫色菱形“融合位置”。types.ts增TrackResult/TrackLive，CSS增加`--fusion`/`.fusion/.fusion-label/.fusionKey`并允许spaceKey换行。Replay不订阅、不显示；原A/B点和短轨迹保持原样。
+- **融合条件**：B/D的位置更新仍只用通过卡方门限且距主观测≤`fusion_radius_m=0.35m` 的观测聚类等权平均（R_eff=R/m），再Joseph更新。所以同一目标在重合区由双雷达同时贡献时，`used_radars=['A','B']`且前端标签“融合 A+B”；只有一路贡献或coasting时标签仍是融合位置（估计器输出），tooltip可见实际来源。**两路投影位置相差超过350mm不会强行平均**——那通常是两个不同目标/反射点或安装几何未标定，应查几何/放置而不是调大融合半径掩盖。
+- 真实2026-12-21采样：硬件A/B均connected并有帧；某段A有1目标时tracker used_radars=['A']，另一段B有1目标时=['B']，A同一帧多槽/多反射时可见['A','A']；部分时刻两路各1目标但投影后相差约1.5m（A约-0.8,1.4m/B约+0.7,1.4m）未通过0.35m同目标聚类，前端只跟当前单主航迹并仍显示原始A/B点。需要现场把同一目标放入真实交集并核对 `/api/geometry`/安装后，`融合 A+B` 才会出现——这是融合目标关联的物理前提，不是简单画点缺失（紫色跟踪点本轮已显示）。
+
+### 7.2 自动云台跟随桥接
+
+- `backend/gimbal_follow.py`：`GimbalFollowConfig.from_mapping` 校验 `tracking.gimbal_follow`：enabled(bool, 当前 config 为true)、center_x_m/center_y_m(m,默认0=全局原点/云台转轴名义位置，实物需标定)、rate_hz20、hold_ms300、max_track_age_s0.5。桥接线程不属于跟踪算法/云台协议层，只调用二者的公开接口。
+- 每 tick：gimbal端口不存在→清目标停发(`gimbal_unavailable`)；tracking非running/无latest→`no_track`；latest未初始化或状态非tracking/coasting→`tracking_lost`+clear_target；last_update_age_s>max→`stale_track`+clear_target；否则取predicted_x/y（缺失用x/y），有限性检查，`bearing=degrees(atan2(px-center_x,py-center_y))`，`set_target_bearing(bearing,hold_ms=300)`刷新租约，最后状态`active`，记录last_bearing_deg/last_input_x_m/last_input_y_m/commands/last_action_age_s。云台服务再按10Hz、180°/s限速、TTL350ms发送PAN_SET并等ACK。
+- `GET /api/gimbal/follow` 状态；`POST /api/gimbal/follow {"enabled":true|false}` 恢复/暂停；false时pause→clear_target→gimbal.request_stop()发STOP；`/api/gimbal/aim`和`/api/gimbal/stop`先pause自动跟随，再次POST true恢复；`/api/status`有`gimbal_follow`摘要。前端原自动联动按钮仍未接线；后端按配置默认自动运行。安全停止不发心跳即可靠TTL，但为立即禁用用POST follow false。
+- **实机诊断**：真实STOP ACK正确；PAN_SET/PAN ACK 20/20（10–12ms、0超时/0协议错）；开启桥接后`gimbal_follow.state=active`，`last_bearing_deg`与`travel_deg`随有效track变化且`frames_sent==acks_ok`；POST follow false后最后命令STOP、frames_sent稳定不增，再true恢复。结论：此前“不联动”是Pi侧缺少桥接代码（本轮已实现），不是下位机问题。**Pi供电**：同期 `vcgencmd get_throttled=0x50000`、dmesg多次Undervoltage、多次重启/掉线，须先修供电/舵机独立电源，否则任何联动都会中断。
+
+
+## 7. 测试
 
 `python -m unittest discover -s tests -v`（Linux 树莓派 venv，无硬件）：
 

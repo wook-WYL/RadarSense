@@ -100,7 +100,7 @@ MATLAB v4.1 在 Windows 用 `serialportlist`+SERIALCOMM+PnP FriendlyName 排序�
 | POST | `/api/gimbal/aim` | JSON：`{"bearing_deg": 90.0, "hold_ms": 1500}`；`bearing_deg` 为全局前向 0°、右正左负；`hold_ms` 可省略（默认 `target_timeout_ms`，50..600000）。服务按 control_hz 持续发送带 TTL 的 PAN_SET，到期无新目标则不再发送（由 MCU TTL 看门狗负责中位/失效保护；Python 虚拟伺服不模拟 TTL 计时）。返回状态；gimbal 禁用 409、参数错误 422、无可用串口 503 |
 | POST | `/api/gimbal/stop` | 立即清目标并请求 STOP；服务线程发送/等待 ACK（最多约 2 s）后返回最新状态；MCU 需下一次显式 `enable=1` 的 PAN_SET 才重新使能 |
 
-`/api/status` 和 `/api/devices` 的 `gimbal` 现在来自 `GimbalService.status()`；离线时为 `state: disconnected`（有错误原因），不再是固定的 `disabled`。当前只有**手动方位 API**，尚未接入跟踪器自动输出：算法迁移阶段需在独立任务中把预测点换算为 `bearing_deg` 并调用 `set_target_bearing`，不能在雷达采集线程/Store 锁/WS 循环里直接发送。
+`/api/status` 和 `/api/devices` 的 `gimbal` 现在来自 `GimbalService.status()`；离线时为 `state: disconnected`（有错误原因），不再是固定的 `disabled`。2026-12-21 起已新增独立桥接 `backend/gimbal_follow.py` 把跟踪器的预测全局点换算为 `bearing_deg` 并调用 `set_target_bearing`（见下节）；手动 aim/stop 仍保留并会自动暂停桥接。
 
 示例：
 
@@ -113,11 +113,18 @@ curl -fsS -X POST "$BASE/api/gimbal/aim" -H 'Content-Type: application/json' \
 curl -fsS -X POST "$BASE/api/gimbal/stop"
 ```
 
+## 5.1 自动跟踪→云台桥接（2026-12-21 新增）
+
+- 配置 `tracking.gimbal_follow: {enabled:true, center_x_m:0.0, center_y_m:0.0, rate_hz:20.0, hold_ms:300, max_track_age_s:0.5}`。`backend/gimbal_follow.py` 的 `GimbalFollowBridge` 是独立 daemon 线程，不依赖具体跟踪算法：读 `TrackingService.live_snapshot()` 的 `latest.predicted_x_m/predicted_y_m`（缺失退回 x/y），以云台轴心全局坐标 `(center_x_m,center_y_m)` 算 `bearing=degrees(atan2(px-cx,py-cy))`，调用 `GimbalService.set_target_bearing(bearing, hold_ms=300)`；舵机限幅/限速/ACK/TTL仍由 `GimbalService`+MCU负责。
+- 仅在 `tracking.state=="running"`、latest已初始化且 status为 `tracking`/`coasting`、快照年龄≤`max_track_age_s`、云台端口仍存在时刷新目标租约。无有效航迹/tracking_lost/stale_track/云台离线时 `clear_target()` 停止发新 PAN_SET（租约到期，由 MCU TTL 看门狗保护）。桥接state：`waiting/active/paused/tracking_lost/stale_track/no_track/gimbal_unavailable/error`，`status()`返回last_bearing_deg/last_input_x_m/y_m/commands/last_action_age_s/参数。
+- 接口：`GET /api/gimbal/follow` 查看状态；`POST /api/gimbal/follow {"enabled":true|false}` 恢复/暂停（false→暂停+清目标+`request_stop`发STOP）。`/api/gimbal/aim` 与 `/api/gimbal/stop` 手动操作先 `pause()` 自动跟随以防覆盖，需要再次 POST follow true 才恢复；`/api/status` 顶层有 `gimbal_follow` 摘要。原前端“自动联动”开关仍未接线；后端桥接按配置 enabled 自动运行。
+- **实机结论（2026-12-21）**：在真实 A/B 雷达+相机+云台连接下，STOP 得到正确 ACK（acked_type2,status0,applied135.00°）；手动 PAN_SET 20帧全部ACK status0（约10–12ms/帧，0超时/0协议错误）；启用桥接后 state=active、预测方位驱动 travel 随之变化、`frames_sent==acks_ok`（累计数百帧）；POST follow false 后最后命令STOP且 frames_sent 冻结，再true恢复。因此“舵机没有联动”的直接原因是树莓派侧原先缺少跟踪→云台的自动桥接（并非MCU不响应）；本轮已补齐。**但同时树莓派 `vcgencmd get_throttled=0x50000`、dmesg多次 `Undervoltage detected!`、期间多次重启/SSH掉线（uptime复位）→ 树莓派供电/线缆不足（舵机负载加重）；必须更换足额5V电源/短粗线、舵机独立供电共地后再无人值守自动跟随。** 早期“仅手动 API/未接实物”段为历史状态。
+
 ## 6. 无硬件验证与边界
 
-- `python -m unittest discover -s tests -v`：当前 **35 项通过**（含几何、云台、串口、掉线、B/D 跟踪）。覆盖 CRC/固定字节向量、坏 CRC/长度/reserved 拒绝、分片+垃圾 ACK 解析、舵机限幅/限速/PWM、VirtualServo、Linux 检测排序/排除/多候选歧义/hint、几何 MATLAB 基线、回环服务完整 aim→PAN_SET→ACK→限速→STOP→重新使能。
+- `python -m unittest discover -s tests -v`：当前 **44 项通过**（含几何、云台、串口、掉线、B/D 跟踪、自动跟随桥接与 live snapshot）。覆盖 CRC/固定字节向量、坏 CRC/长度/reserved 拒绝、分片+垃圾 ACK 解析、舵机限幅/限速/PWM、VirtualServo、Linux 检测排序/排除/多候选歧义/hint、几何 MATLAB 基线、回环服务完整 aim→PAN_SET→ACK→限速→STOP→重新使能。
 - `tests/test_gimbal_pty.py`：真实 pyserial 打开 Linux PTY，另一端以 `VirtualServo` 回 ACK；验证了真实的 8N1 串口读写路径、seq/角度回显、STOP。DTR/RTS 在 PTY 上可能不生效，只记录警告。`GimbalHotUnplugTests` 模拟 by-id/设备路径消失：空闲且不发任何指令时约一个控制周期内必须 `connected`→`disconnected`、`port=null`、`last_disconnect_reason` 记录 `gone`，并有完整回归断言。
 - 现场复现记录：修复前后端 PID fd21 指向 `/dev/ttyUSB2 (deleted)`、`/dev/ttyUSB*` 与 `/dev/serial/by-id` 已不存在，但 `/api/gimbal/status` 仍 `state=connected,error=null,frames_sent=0`；修复后重启在无设备状态为 `disconnected`，并用上述 PTY 路径消失测试覆盖同一 stale-fd 场景。
 - 临时配置 `gimbal.loopback: true` 启动真实 FastAPI 服务（端口 8103）：`POST /api/gimbal/aim {"bearing_deg":90,"hold_ms":1500}` 后 0.55 s 内发送 6 帧、6 个 ACK、0 超时、0 协议错，行程由 135° 平滑到 225°，seq 连续；`POST /api/gimbal/stop` 收到 STOP ACK（acked_type=2，ok=true），非法 bearing/missing 字段返回 422。
 - 无设备时（当前 `/dev/ttyUSB*`、`/dev/ttyACM*`、`/dev/serial/by-id` 不存在）真实配置启动后 `/api/gimbal/status` 为 `disconnected`、`/api/gimbal/ports` 为 `none`，没有伪造在线。实际热插拔后自动重连/重枚举仍需按部署文档在实物上复测。
-- **尚未验证**：真实下位机固件是否严格实现 MATLAB 协议、真实 ACK 时延/丢帧/TTL 回中/PWM/机械限位；CH340/CP210x 等实际 `ID_MODEL`/串口名，需接硬件后运行 `/api/gimbal/ports` 核对并按需填 `port_hints`。真实云台运动测试不属于本轮（实物未安装）。
+- **当前硬件验证状态（2026-12-21）**：真实下位机已能正确回 STOP/ACK 和连续 PAN_SET ACK，自动跟随桥接实际驱动了行程（见5.1）；仍需完成 PWM 端点/中位/行程/限位/回差/方向/TTL实物计时/稳态精度标定，以及供电（`get_throttled`必须排除欠压）稳定后的长时运行。`/api/gimbal/ports` 已实际识别3个CH340，其中按 by-id 的 ttyUSB0 被识别为云台；断电重启后 tty 编号可能变化，自动检测/排除雷达端口逻辑有效。早期“实物未安装/仅手动API”为历史状态。

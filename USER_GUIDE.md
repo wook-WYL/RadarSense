@@ -4,7 +4,7 @@
 
 **目录**
 
-> **当前分支增量说明（2026-12-20）**：本手册以主分支 P5-A 原文与章节结构为基线，保留全部原有操作说明；各节带“当前分支更新”的注记和文末“当前分支新增功能与操作”为 `feature/raspberry-pi-integration` 的增量。新增内容：`server.host:0.0.0.0` 修复绑定、MATLAB v4.2 推荐名义几何、云台协议/控制与 Linux 自动识别（物理掉线会显示离线）、B/D 可插拔跟踪与 API。详细标定见 [实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)，云台见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)，跟踪见 [docs/tracking.md](./docs/tracking.md)。当前树莓派未接实物，离线为真实状态。
+> **当前分支增量说明（2026-12-20）**：本手册以主分支 P5-A 原文与章节结构为基线，保留全部原有操作说明；各节带“当前分支更新”的注记和文末“当前分支新增功能与操作”为 `feature/raspberry-pi-integration` 的增量。新增内容：`server.host:0.0.0.0` 修复绑定、MATLAB v4.2 推荐名义几何、云台协议/控制与 Linux 自动识别（物理掉线会显示离线）、B/D 可插拔跟踪与 API。详细标定见 [实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)，云台见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)，跟踪见 [docs/tracking.md](./docs/tracking.md)。2026-12-21更新：已接入真实硬件并验证云台自动跟随（需重新刷新前端页面以加载新 dist）；同时发现树莓派欠压/重启告警，必须先改善供电，见文末“2026-12-21增量”。
 
 1. [系统简介](#系统简介)
 2. [硬件准备](#硬件准备)
@@ -359,7 +359,7 @@ center_distance_m: 0.11
 | 实时画面 | 右上显示相机状态及采集帧率。画面时间来自浏览器时钟。点击全屏图标放大，按 Esc 返回。离线时查看提示 |
 | 手动抓拍 | 相机可用时点击，成功提示出现后点“查看照片”。保存原画面 JPEG，不带网页叠加时间。要在分析页找到照片，须在记录期间抓拍 |
 | 开始与停止 | 点击“开始记录”，确认出现“记录中”和时长。完成后点击“停止记录”，等待“实验已保存”。刷新、离开页面或切换到 Replay 不会代替停止操作 |
-| 底栏 | 检查 A/B 频率、相机及云台状态。离线、异常、未启用分别排查硬件、错误和配置。（**当前分支更新**：`gimbal` 状态来自真实 `GimbalService`：`connected`=在线、`disconnected`=离线、`error`=异常、`disabled`=未启用；物理拔掉云台后约一个控制周期+2s前端轮询显示离线。自动联动按钮仍禁用：跟踪结果尚未自动驱动云台；报警未实现。跟踪状态/切换用 API，见文末新增章节） |
+| 底栏 | 检查 A/B 频率、相机及云台状态。离线、异常、未启用分别排查硬件、错误和配置。（**当前分支更新**：`gimbal` 状态来自真实 `GimbalService`：`connected`=在线、`disconnected`=离线、`error`=异常、`disabled`=未启用；物理拔掉云台后约一个控制周期+2s前端轮询显示离线。原前端“自动联动”按钮仍未接线，但后端自动跟随桥接 `tracking.gimbal_follow` 已可自动驱动云台（默认启用，`GET/POST /api/gimbal/follow` 查看/暂停恢复；手动aim/stop会暂停它）；统一图紫色菱形显示融合/跟踪位置；报警仍未实现，见文末2026-12-21增量） |
 
 **A1、A2、B1、B2 表示雷达来源与本帧槽位。** 一个槽位以后可能被另一个目标占用。同一人位于重叠区时可能出现两个测量点。不能用点数统计人数，也不能用短轨迹认定持续身份。设备在线且收到空帧时显示“当前未检测到目标”。
 
@@ -473,7 +473,7 @@ sha256sum "$ARCHIVE"
 | 云台原先在线、拔掉后还显示在线 | 是否运行旧版本服务；查 `/api/gimbal/status` 的 state/port/error/last_disconnect_reason 与进程 fd | 本分支 `SerialTransport.check_health()` 每控制周期查路径/fd/节点身份/ioctl，拔掉或重枚举立即 `disconnected`/`port:null`/`last_disconnect_reason`，关闭旧fd并自动重检；前端2s内离线。若仍在线先重启加载新代码并用 `ps`/`/proc/<pid>/fd` 查旧进程 |
 | 云台状态 error / ACK timeout | `last_ack/ack_timeouts/protocol_errors/last_command/serial_open_trace/handshake_warning` | 检查MCU固件CRC/波特率/回显角度/TTL/接线共地；先Loopback/PTY无硬件测试通过，再查真实MCU；STOP后需下一次enable PAN_SET才恢复 |
 | 跟踪一直 lost / observations=0 | `/api/tracking/status` 的 state/last_error/parameters；`/api/status` 雷达connected/geometry enabled；`camera`和帧年龄 | 先恢复雷达与geometry；无目标/空帧会lost/coasting；仅用有限 `global_x_m/y_m` 及 `speed_m_s`（m/s径向），`max_frame_age_s=.5` 会丢过旧帧。若D显示B_fallback看fallback_reason/speed_measurements_rejected；默认B，可切换D对比 |
-| 跟踪切换不生效/重启复位 |  `/api/tracking/status` 的 algorithm/available_algorithms/latest/steps；配置 tracking.algorithm | 运行时 `POST /api/tracking/algorithm {"algorithm":"D"}` 不写回配置且重置航迹/待处理，重启回 `tracking.algorithm`（默认B）；reset仅清航迹；未知算法422。尚无跟踪UI/自动云台联动，D需标定σv后再考虑使用 |
+| 跟踪切换不生效/重启复位 |  `/api/tracking/status` 的 algorithm/available_algorithms/latest/steps；配置 tracking.algorithm | 运行时 `POST /api/tracking/algorithm {"algorithm":"D"}` 不写回配置且重置航迹/待处理，重启回 `tracking.algorithm`（默认B）；reset仅清航迹；未知算法422。已有后端自动跟随桥接（`GET/POST /api/gimbal/follow`）和前端紫色融合/跟踪位置；仍无独立跟踪轨迹面板/切换按钮，D需标定σv后再考虑使用 |
 
 
 ## 当前分支新增功能与操作（2026-12-20）
@@ -485,19 +485,29 @@ sha256sum "$ARCHIVE"
 - 先看 `curl -fsS http://127.0.0.1:8100/api/gimbal/status`（或当前实际IP）：`state` 只有连接真实串口并打开成功才 `connected`；无硬件/路径消失 `disconnected`，ACK超时/协议错为 `error`，配置关闭为 `disabled`。检测候选：`curl -fsS "$BASE/api/gimbal/ports"`：列出 `/dev/ttyUSB*`/`ttyACM*` 的 by-id/厂商/型号/VID/PID/分数；已配置雷达端口 `excluded:true`；只剩唯一物理USB串口才自动选，多个候选 `ambiguous` 时在 `config.yaml` 设 `gimbal.port: /dev/serial/by-id/...` 或 `gimbal.port_hints: ["唯一厂商/型号文本"]`，重启。不向候选口发探测帧。
 - 手动 aim（仅在可信网络）：`curl -fsS -X POST "$BASE/api/gimbal/aim" -H 'Content-Type: application/json' -d '{"bearing_deg":30,"hold_ms":1500}'`。`bearing_deg` 全局前方0°、右正左负，内部限幅±135°；`hold_ms` 默认 `target_timeout_ms=1000`（50..600000）。后台10Hz在租约内发带TTL350ms的PAN_SET并按180°/s限速；租约过期不再发PAN_SET，真实MCU应按TTL回中/失效保护（Loopback虚拟MCU只协议/行程，不模拟真实TTL/PWM）。`curl -fsS -X POST "$BASE/api/gimbal/stop"` 清目标并请求STOP，最多等约2s返回状态；下一次显式enable PAN_SET才恢复。无可用端口 aim返回503、禁用409、参数错422。
 - `gimbal.enabled`、波特率、行程270/中位135/±135、direction、PWM理论500..2500us、限速180°/s、DTR/RTS释放+1.5s boot delay 等见 `config.yaml` 与 docs。**`pwm_us` 只是状态里的理论值，PWM由MCU固件产生，本仓库无固件且实物未验证**；先空载限流再标定行程/限位/方向/回中/速率/TTL/ACK；不要直接大角度驱动未标定舵机。
-- **物理掉线修复**：`SerialTransport.open`保存节点身份，后台每控制周期查路径、fd、节点身份和 `in_waiting` ioctl；拔掉USB/by-id消失/重枚举为不同节点时立即关旧fd、清 `port`、state `disconnected`、记录 `last_disconnect_reason` 并自动重检，读写异常同样降级。前端 `Monitor.tsx` 的 `useLive` 每2s轮询 `/api/status`，所以底栏从“在线”变“离线”。原P5-A“云台与自动联动当前不可用”已部分更新：云台状态/手动API可用，自动联动按钮仍禁用。
+- **物理掉线修复**：`SerialTransport.open`保存节点身份，后台每控制周期查路径、fd、节点身份和 `in_waiting` ioctl；拔掉USB/by-id消失/重枚举为不同节点时立即关旧fd、清 `port`、state `disconnected`、记录 `last_disconnect_reason` 并自动重检，读写异常同样降级。前端 `Monitor.tsx` 的 `useLive` 每2s轮询 `/api/status`，所以底栏从“在线”变“离线”。原P5-A“云台与自动联动当前不可用”已更新：云台状态/手动API和后端自动跟随都可用；前端原“自动联动”按钮没有接线，是UI未接，控制状态用 `/api/status` 的 `gimbal_follow` 或 `/api/gimbal/follow` 查看。
 
 ### 2. 目标跟踪 B/D（当前为单主目标，API 查看）
 
 - `config.yaml` `tracking.enabled:true, algorithm:B` 默认纯位置 CV-Kalman（MATLAB updateTracker 的 SI 移植）。`GET /api/tracking/status` 查看：`state`(disabled/unavailable/waiting/running/error)、`algorithm`、`available_algorithms:["B","D"]`、`steps/observations/frames_seen/fallback_steps/effective_engine/latest/parameters/last_error`。`latest` 是最近 TrackResult：`status` tracking/coasting/lost、`x_m/y_m/vx_m_s/vy_m_s/speed_m_s/position_std_m/velocity_std_m_s/predicted_x_m/predicted_y_m/used_meas/used_radars/details`；无雷达时 `state=running`但observations=0、latest lost属正常。
 - D（径向速度辅助 CV-EKF）在 B 的位置更新后按每雷达最多一个有效速度更新：`details.engine="D"` 表示本步有速度成功；`B_fallback` 表示本步退回B后验（`fallback_reason`：speed_missing/speed_channel_disabled/speed_gate_exceeded...，另有 `speed_measurements_rejected`）。`radial_speed.enabled:false` 时 D 每步与 B 数值一致。默认 `measurement_std_m:0.055`、`radial_speed.measurement_std_m_s:0.10` 等是未标定占位值；先用B采真实数据，按部署文档标定后再保守启用D并比较位置/速度/0.18s预测误差。
-- 运行时切换（不写回配置，重启回到config值；切换会重置航迹/pending/steps）：`curl -fsS -X POST "$BASE/api/tracking/algorithm" -H 'Content-Type: application/json' -d '{"algorithm":"D"}'`；切回B把值换"B"；`curl -fsS -X POST "$BASE/api/tracking/reset"` 仅重置。`/api/status` 顶层新增 `tracking` 摘要。未知算法422，tracking禁用409类/几何不可用状态 unavailable。当前没有跟踪轨迹UI/切换按钮，也不自动驱动云台。
+- 运行时切换（不写回配置，重启回到config值；切换会重置航迹/pending/steps）：`curl -fsS -X POST "$BASE/api/tracking/algorithm" -H 'Content-Type: application/json' -d '{"algorithm":"D"}'`；切回B把值换"B"；`curl -fsS -X POST "$BASE/api/tracking/reset"` 仅重置。`/api/status` 顶层新增 `tracking`、`gimbal_follow` 摘要。未知算法422，tracking禁用409类/几何不可用状态 unavailable。**2026-12-21**：新增 `WS /ws/tracking`（每次revision变化推送 `latest` TrackResult等）驱动前端实时紫色菱形融合/跟踪位置；没有独立跟踪轨迹面板/算法切换按钮，切换仍用API。后端独立桥接 `GimbalFollowBridge` 已自动驱动云台（默认配置 `tracking.gimbal_follow.enabled:true`），详见下节。
 - 跟踪服务只接受雷达 `connected`、timestamp年龄≤`max_frame_age_s:0.5` 的新帧全局坐标；无 geometry（`global_x_m/global_y_m`）时不可用。算法层在 `backend/tracking/` 可注册替换（见 docs/tracking.md 的 Protocol/AlgorithmRegistry），默认单主目标，不含多目标关联/去重/历史轨迹持久化。
 
 ### 3. 当前分支运行/测试与文档
 
-- 当前树莓派实测环境 Python 3.13.5（原目标3.11）、Node v20.19.2/npm9.2.0（可 `npm run check`/`build`）；无硬件测试 `~/.venvs/radarsense/bin/python -m unittest discover -s tests -v` 当前 **35 项通过**（几何/云台固定字节/限速/ACK/串口识别/PTY虚拟MCU/**路径消失掉线**/B的MATLAB数值回归/D回退/切换/自定义算法注册）。当前树莓派无 `/dev/ttyUSB*`、`/dev/ttyACM*`、`/dev/v4l/by-id`，`/api/status` 各设备disconnected为真实状态，不能把名义配置当实物验收。
-- 新增详细操作/标定要求：[docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)（雷达/相机/云台机械、接线、安全、静态位置/速度/相机光轴/像素—方位/PWM/行程/TTL/ACK/掉线验收表）；跟踪选型对比 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。仍待完成：实物标定/硬件在环、真实MCU固件、多目标关联/人数去重、自动报警、自动云台联动、自动抓拍准确率。
+- 当前树莓派实测环境 Python 3.13.5（原目标3.11）、Node v20.19.2/npm9.2.0（可 `npm run check`/`build`）；无硬件/回环测试 `~/.venvs/radarsense/bin/python -m unittest discover -s tests -v` 当前 **44 项通过**（几何/云台固定字节/限速/ACK/串口识别/PTY虚拟MCU/**路径消失掉线**/B的MATLAB数值回归/D回退/切换/自定义算法注册/**自动跟随桥接方位、暂停恢复、丢失/过期/云台离线清目标、live snapshot revision**）。**2026-12-21**：已检测到3个CH340串口（A/B雷达+云台）、H65相机 video0；`/api/status` 两雷达connected约11Hz、相机connected 1280x720约20fps、云台connected ttyUSB0 by-id；这些都是真实在线，不是仍无硬件。
+- 新增详细操作/标定要求：[docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)（雷达/相机/云台机械、接线、安全、静态位置/速度/相机光轴/像素—方位/PWM/行程/TTL/ACK/掉线验收表）；跟踪选型对比 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。仍待完成：完整实物标定/PWM限位/TTL验收、多目标关联/人数去重、自动报警、自动抓拍准确率；**树莓派欠压/重启必须先处理**。自动跟随桥接已实现并实物验证，详见下节。
+
+
+### 4. 2026-12-21 增量：前端融合位置、自动跟随与供电告警
+
+**前端融合/跟踪位置（需刷新页面加载新 dist）**：无硬件时已 `npm run build`，`index.html` 引用新带hash资源；打开实时Live后 `useLive`额外连接 `/ws/tracking`（断线重连），统一图新增紫色菱形标记（`data-fused`），图例有“融合位置”。标记坐标取 `TrackResult.x_m/y_m`（跟踪器估计，非原始简单平均）；tooltip显示X/Y、速度、0.18s预测、`used_radars`、`used_measurements`、算法及details.engine。`used_radars`同时含A和B时标签 **“融合 A+B”**；单路更新或coasting时显示“融合位置”（coasting虚线半透明，预测滑行）。只有通过位置门限并在 `fusion_radius_m=0.35` 内聚类的观测才等权融合/进入同一航迹；A/B相距超阈值、属于不同反射点/目标时不会强行平均。Replay不订阅实时tracking、不画融合点。当前跟踪仍单主目标，如果A/B各自报告不同目标，图中紫色点只跟随当前那一条主航迹，另外的A/B原始点仍按原颜色显示。若希望重合区稳定出现“融合 A+B”，需保证两路观测投影后的距离在门限内，否则先按标定文档校几何/安装。工具/状态：`GET /api/tracking/status` 的 `used_radars/used_measurements/effective_engine`；WS `/ws/tracking` 推送 revision-stamped `{state,algorithm,latest,...}`。
+
+**自动跟踪→云台（默认启用）**：`config.yaml` 新增 `tracking.gimbal_follow: {enabled:true, center_x_m:0.0, center_y_m:0.0, rate_hz:20.0, hold_ms:300, max_track_age_s:0.5}`；独立桥接 `backend/gimbal_follow.py` 读取有效的 `latest.predicted_x_m/predicted_y_m`（0.18s前瞻，累计估计点位），相对云台轴心 `(center_x_m,center_y_m)` 求 `bearing=atan2(dx,dy)`（度，右正），以20Hz调用云台服务刷新300ms目标租约。`predicted`缺失退回当前估计x/y；tracking非running/无latest→停止；latest未初始化或非tracking/coasting→停止并清目标；tracking快照年龄>0.5s→停止；云台串口断线/无端口→清目标停止。平台侧只发带TTL的PAN_SET并按180°/s限速；真机TTL/STOP仍由MCU固件落实。状态：`GET /api/gimbal/follow`（或 `/api/status` 的 `gimbal_follow`）查看 `state`：waiting=等待有效track；active=正在跟随；paused=被手动操作停用；tracking_lost/stale_track/no_track/gimbal_unavailable/error=无有效输入已停止；另看 `reason/last_bearing_deg/last_input_x_m/y_m/commands/last_action_age_s`。`commands`是桥接调用次数（20Hz），实际串口发送次数看 `/api/gimbal/status` 的 `frames_sent/acks_ok`。**暂停/恢复**：`curl -fsS -X POST "$BASE/api/gimbal/follow" -H 'Content-Type: application/json' -d '{"enabled":false}'` → 桥接paused并请求STOP，`frames_sent`不再增长（安全停止）；`-d '{"enabled":true}'` → 恢复自动跟随；`/api/gimbal/aim` 和 `/api/gimbal/stop` 手动操作也会先暂停自动跟随（避免被覆盖），要恢复自动跟随需再POST follow true。前端原“自动联动”按钮仍未接线，但后端默认自动运行，不需要点该按钮；若不想自动跟随，把配置 `gimbal_follow.enabled:false` 重启或运行时POST false。
+
+**本次实机诊断结论（2026-12-21）**：下位机控制部分与Pi协议兼容。停止状态发STOP得到ACK `acked_type=2,status=0,applied_angle=135.00°`；随后连续PAN_SET在10–12ms内收到正确ACK，0超时/0协议错误；启用上面桥接后 `gimbal_follow.state=active`，跟踪预测方位约20–56°时 `travel_deg`相应变化，`frames_sent==acks_ok`（实测数百帧）；POST follow false后last_command=stop、frames_sent不再增长且ACK ok，重新true后恢复发送。可见“舵机没有联动”的直接原因是Pi侧之前只实现了手动aim/stop而**没有跟踪→云台桥接**（本轮已补），不是下位机不响应。
+**另发现树莓派供电问题（必须处理）**：运行期间 `vcgencmd get_throttled` 返回 **`0x50000`**（bit16欠压已发生、bit18节流已发生），dmesg出现多次 **`hwmon hwmon3: Undervoltage detected!`**（如12:08:44、12:10:25、12:10:47），并伴随SSH掉线、8100拒绝连接、Pi uptime复位（多次重启）；重启后可用但会反复。这是树莓派电源/线缆/同时带载（舵机大电流）问题，不是下位机协议问题。处理：使用足额树莓派5电源（如官方5V/5A）和短粗USB-C线；舵机用独立5–6V电源且与MCU/树莓派共地，不经GPIO取电；可先只接Pi+H65+雷达测 `vcgencmd get_throttled`（开机后应0x0，负载下bits0–3保持0，重插后bits16–19不应再全1），再看dmesg无Undervoltage；供电未稳定前不要让自动跟随无人值守运行。原硬件/标定要求仍见 [DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)。
 
 
 [返回项目首页](./README.md) · [查看接口与实现](./DEVELOPMENT.md)

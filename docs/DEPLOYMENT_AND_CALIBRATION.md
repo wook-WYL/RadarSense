@@ -1,7 +1,7 @@
 # RadarSense 雷达 / 摄像头 / 云台实物部署建议与标定需求
 
-> 版本：2026-12-20，适用开发分支 `feature/raspberry-pi-integration`。
-> 当前状态：树莓派上只有软件开发环境；`/dev/ttyUSB*`、`/dev/ttyACM*`、`/dev/v4l/by-id/` 均不存在，双雷达/相机/云台 MCU 都未接。本文是**实物到场后的操作顺序、检查项与标定记录要求**，不是已完成的实测结果。
+> 版本：2026-12-21，适用开发分支 `feature/raspberry-pi-integration`。
+> **当前状态（2026-12-21）**：已接入实际硬件：`/dev/ttyUSB0/1/2`（3×CH340）、`/dev/v4l/by-id/usb-H65...`→video0/1；后端实测两雷达connected约11Hz、相机connected 1280×720约20fps、云台connected（按排除雷达端口后自动选剩余tty/ by-id）。已实测STOP/PAN_SET ACK与自动跟随闭环，详见 `docs/gimbal_serial.md` §5.1、`docs/tracking.md` §7。**同时树莓派出现欠压/重启，需先处理§0供电项**。本文其余是部署/标定操作与记录要求；未实测的标定项仍须按表完成，不能把当前连通当成标定完成。
 > 参考：MATLAB `recommended_layout.m`/`+radar/defaultParams.m`/`+radar/poseToGeometry.m`、MATLAB `docs/06_serial_port_detection.md`、LD2450 官方协议 V1.03、本项目 `docs/gimbal_serial.md`、`docs/tracking.md`。
 
 ## 0. 安全边界与部署顺序
@@ -9,6 +9,7 @@
 - 任何参数修改前先备份 `config.yaml`（运行配置可用 `RADARSENSE_CONFIG=/home/wook/RadarSense/config.yaml` 指定），并确认没有实验在记录（`GET /api/recording/status`）。
 - 建议顺序：**机械安装/走线 → 两台雷达分别接入识别 → H65 相机 → 云台先 Loopback/虚拟 MCU 验证 → 接真实 MCU（舵机先脱开负载、限流供电）→ 标定与验收 → 最后才考虑启用 D/自动联动**。
 - 舵机动力电源与树莓派逻辑电源分开；MCU/舵机 5–6 V 大电流不要从 GPIO 取电。树莓派 UART IO 是 3.3 V，USB-TTL 与 MCU 逻辑电平需匹配，信号地共地；接线前断电。
+- **2026-12-21 实机供电告警（P0）**：接上两雷达+H65+云台后观察到 `vcgencmd get_throttled` 返回 `0x50000`（bit16欠压已发生、bit18节流已发生），`dmesg` 多次 `Undervoltage detected!`，期间SSH/网络掉线、8100拒绝连接、uptime复位（多次重启）。这是树莓派5供电/线缆或舵机大电流拉低电源的问题，不是下位机协议问题。处理：足额5V/5A树莓派5电源、短粗USB-C线、舵机独立5–6V电源并共地、避免舵机电流经过Pi；开机后空载/满载检查 `vcgencmd get_throttled` 应无欠压位、`dmesg | grep -i undervoltage` 无新记录，重启后不应再掉线。未解决前不要无人值守开自动跟随。
 - 当前后端接口无认证，`server.host: 0.0.0.0` 仅在可信有线网络使用；调试电脑不要同时运行第二个 RadarSense 采集后端。
 
 ## 1. 安装前的硬件与软件准备
@@ -30,7 +31,7 @@
 
 - 全局 X 向右、Y 向前；原点为两雷达名义封装中心连线的中点；`atan2(X,Y)` 度，0°=+Y，右偏为正。局部 x 右、y 前；LD2450 原始 X 正值对应面向雷达时的右侧，Y 正向前；速度原始径向，正=远离。
 - MATLAB 基准中 `pose.x/y` 是**封装几何中心**，探测原点 `O=C+R[0;L/2]`；本项目 `/api/geometry` 返回的 `radars.A.x_m/y_m` 是投影实际使用的**前端面原点**，同时给出 `center_x_m/center_y_m` 方便和卷尺实测的中心位置对照。两者不要混用。
-- 全球坐标系原点/云台转轴暂约定为雷达中心中点；如果机械云台转轴和该点有偏移，后续自动瞄准必须把该偏移纳入几何/桥接计算，不能用手动 `/api/gimbal/aim` 的角度直接当目标相对云台轴的方位。本轮自动跟踪尚未接云台，先记录偏移即可。
+- 全球坐标系原点/云台转轴暂约定为雷达中心中点；如果机械云台转轴和该点有偏移，自动跟随桥接已使用 `tracking.gimbal_follow.center_x_m/center_y_m`（默认0），必须实测该偏移并更新配置；不能用手动 `/api/gimbal/aim` 的角度直接当目标相对云台轴的方位。2026-12-21 起自动跟踪已通过独立桥接接入云台（见§0/§7）。
 
 ### 2.2 安装步骤
 
@@ -144,6 +145,8 @@ ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
 
 标定完成后应更新本文档同目录的后续实测记录（日期/人员/版本/数据文件路径），不要只把结果口头记住。修改 `config.yaml` 后重启 `bash start.sh` 才生效。
 
+**2026-12-21 自动跟随/融合显示相关参数与检查**：`config.tracking.gimbal_follow.enabled:true, center_x_m:0.0, center_y_m:0.0, rate_hz:20.0, hold_ms:300, max_track_age_s:0.5`；`center_x_m/y_m`是云台转轴相对全局原点的坐标，必须按实际机械轴心标定后更新，否则预测方位有固定偏差。`GET /api/gimbal/follow` 看 state/enabled/reason/last_bearing_deg/commands；`POST /api/gimbal/follow {"enabled":false}`安全暂停并STOP、`{"enabled":true}`恢复；`/api/gimbal/aim`/`stop`手动操作也会暂停自动跟随。融合位置显示需 `used_radars`同时含A/B；若两路投影点相距>350mm不会融合，先按§3查几何/同一目标可见性。已验证：真实MCU对STOP/连续PAN_SET全部ACK status0（约10–12ms、0超时/协议错误），自动跟随active、travel随预测方位变化、暂停后frames_sent冻结、恢复后继续。仍需按本表完成PWM端点/限位/回差/TTL实际计时、几何/速度/相机标定和欠压处理。
+
 ## 7. 验收检查表（每一项留记录）
 
 - [ ] `git status` 分支正确；备份配置；`pip check`、`npm run check`、`python -m unittest discover -s tests -v` 通过。
@@ -154,3 +157,6 @@ ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
 - [ ] 云台先 loopback→PTY/单元测试→空载真 MCU：`/api/gimbal/ports` 雷达排除、MCU selected 或显式 hint 正确；`state=connected`；ACK 成功率/延迟记录；STOP/TTL回中/重新使能符合；行程/PWM/中位/方向/回差/限速在安全范围确认。
 - [ ] B 基线先跑通并记录；D 切换后 `effective_engine` 多数为 D，速度缺失/异常时 `B_fallback` 可见且位置结果合理；对比 B/D 位置、速度、0.18s预测误差/航迹连续性，选定的 `measurement_std_m`、`radial_speed.measurement_std_m_s` 等写入配置并记入标定记录。
 - [ ] 未解决项明确（例如相机未标定、云台 TTL 未实测、D 权重未定）时，不要把自动联动/自动部署当成已验收；保持 B 或只用手动 `/api/gimbal/aim`。
+- [ ] **供电（2026-12-21新增，优先）**：`vcgencmd get_throttled` 无欠压/节流位（观察值0x50000表示已发生欠压+节流），`dmesg`无新Undervoltage，连续运行/舵机动作/重启后SSH与8100稳定；舵机独立电源共地；未解决前不无人值守自动跟随。
+- [ ] **前端融合位置（2026-12-21新增）**：浏览器刷新加载新dist；实时统一图显示紫色菱形 `data-fused`（`/ws/tracking`），悬停有X/Y/速度/预测/来源；`used_radars`含A/B时“融合 A+B”，单路/coasting时“融合位置”（虚线/半透明）；Replay不显示；同目标两路投影差≤350mm才融合，不强行平均不同目标。
+- [ ] **自动跟随（2026-12-21新增）**：`GET /api/gimbal/follow`为active且 `/api/gimbal/status` frames_sent≈acks_ok、travel随预测方位变化；`POST /api/gimbal/follow {"enabled":false}`后最后命令stop且frames_sent冻结；`{"enabled":true}`恢复；手动aim/stop会暂停自动；无track/过期/云台离线不发送并清目标；云台转轴 `center_x_m/y_m` 已标定；供电稳定后做限位/急停/长时验证。
