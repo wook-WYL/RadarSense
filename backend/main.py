@@ -201,6 +201,27 @@ def create_app(cfg):
         except TrackerAlgorithmError as exc:
             raise HTTPException(422, str(exc))
 
+    @app.post("/api/tracking/select")
+    def tracking_select(payload: dict = Body(...)):
+        if tracking is None:
+            raise HTTPException(503, "tracking service unavailable")
+        if "x_m" not in payload or "y_m" not in payload:
+            raise HTTPException(422, "x_m and y_m (global metres) required")
+        try:
+            return tracking.select_target(payload["x_m"], payload["y_m"],
+                                          payload.get("radar_id"), payload.get("slot"))
+        except TrackerAlgorithmError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.post("/api/tracking/clear_selection")
+    def tracking_clear_selection():
+        if tracking is None:
+            raise HTTPException(503, "tracking service unavailable")
+        try:
+            return tracking.clear_target_selection()
+        except TrackerAlgorithmError as exc:
+            raise HTTPException(422, str(exc))
+
     @app.post("/api/tracking/reset")
     def tracking_reset():
         if tracking is None:

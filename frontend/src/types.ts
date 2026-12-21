@@ -53,12 +53,24 @@ export type TrackResult = {
     [key: string]: unknown;
   };
 };
+export type TargetSelection = {
+  mode: "auto" | "manual" | string;
+  anchor_x_m?: number | null;
+  anchor_y_m?: number | null;
+  selected_track_id?: number | null;
+  selected_motion_amplitude_m?: number | null;
+  motion_window_s?: number;
+  switch_margin_m?: number;
+  grace_frames?: number;
+  supported?: boolean;
+};
 export type TrackLive = {
   type?: string;
   revision: number;
   state: string;
   algorithm: string;
   target_mode?: string;
+  target_selection?: TargetSelection;
   available_algorithms?: string[];
   lookahead_s?: number;
   effective_engine?: string | null;

@@ -317,7 +317,7 @@ function Unified({
             clipPath="url(#areaA)"
             fill="#e5f6ed"
           >
-            <title>两路雷达的名义几何重叠区域；紫色菱形为跟踪器融合位置（当前最多单主目标）</title>
+            <title>两路雷达的名义几何重叠区域；紫色菱形为当前跟踪目标估计位置（tooltip显示融合来源/量测）</title>
           </path>
           <g
             clipPath="url(#union)"
@@ -505,17 +505,24 @@ function Unified({
               const dual = used.has("A") && used.has("B");
               const engine = tr.details?.engine ?? tr.algorithm;
               const suffix = tr.track_id != null ? " #" + tr.track_id : "";
+              const isPrimary =
+                !latest?.tracks?.length || tr.track_id === latest.track_id;
+              const role = isPrimary ? "当前跟踪目标" : "候选目标";
+              const fusion = dual ? "A+B融合" : "单雷达";
+              const label = role + suffix + " · " + fusion;
               return (
                 <g
                   key={tr.track_id ?? "primary-" + index}
                   className={"fusion " + tr.status}
                   data-fused="true"
+                  data-primary={isPrimary || undefined}
                   data-track-id={tr.track_id ?? undefined}
-                  aria-label={"融合位置" + suffix}
+                  aria-label={label}
                 >
                   <title>
-                    {"融合位置（跟踪器估计）" +
+                    {role +
                       suffix +
+                      "（跟踪器估计）" +
                       " · X " +
                       tr.x_m!.toFixed(3) +
                       " m · Y " +
@@ -572,7 +579,7 @@ function Unified({
                     opacity=".6"
                   />
                   <text className="fusion-label" x={tx} y={ty + 5}>
-                    {(dual ? "融合 A+B" : "融合位置") + suffix}
+                    {label}
                   </text>
                 </g>
               );
@@ -586,9 +593,9 @@ function Unified({
         <span className="geometryKey" title="仅表示探测扇区交集，不代表目标融合">几何重叠</span>
         <span
           className="fusionKey"
-          title="跟踪器融合估计位置：双雷达同帧参与时标注 A+B；仅单路更新时仍为跟踪估计"
+          title="紫色菱形=当前跟踪目标估计位置；tooltip仍显示融合来源/量测数/算法。双雷达同帧参与标 A+B融合，仅单路标 单雷达；多目标模式的其余航迹标候选目标 #ID"
         >
-          融合位置
+          当前跟踪目标
         </span>
         <span>中心距 {+(model.center_distance_m * 1000).toFixed(2)} mm</span>
       </div>

@@ -181,6 +181,23 @@ main {
   gap: 0.9rem;
   flex-shrink: 0;
 }
+.heading .trackPick {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  min-width: 0;
+}
+.heading .trackPick small {
+  color: #4d5753;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.heading .trackPick button {
+  height: 2.05em;
+  padding: 0 0.65em;
+  border-radius: 9px;
+  font-size: 0.78rem;
+}
 h2,
 .chartTitle {
   font-size: 1.39rem;

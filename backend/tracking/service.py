@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 from .base import TrackerAlgorithm, TrackerAlgorithmError
 from .models import Observation, TrackResult
-from .multi import MultiTargetTracker
+from .multi import MultiTargetTracker, SingleTargetTracker
 from .registry import AlgorithmRegistry, default_registry
 
 
@@ -105,15 +105,25 @@ class TrackingService(threading.Thread):
 
     def _build_algorithm(self, name: str):
         normalized = self.registry.normalize(name)
+        if normalized in ("B", "D"):
+            factory = lambda: self.registry.create(normalized, self.raw_cfg)
+            if self.target_mode == "multi":
+                return MultiTargetTracker(self.raw_cfg, factory, normalized)
+            return SingleTargetTracker(self.raw_cfg, factory, normalized)
         if self.target_mode == "multi":
-            if normalized not in ("B", "D"):
-                raise TrackerAlgorithmError("multi target_mode currently supports built-in B/D only")
-            return MultiTargetTracker(
-                self.raw_cfg,
-                lambda: self.registry.create(normalized, self.raw_cfg),
-                normalized,
-            )
+            raise TrackerAlgorithmError("multi target_mode currently supports built-in B/D only")
         return self.registry.create(name, self.raw_cfg)
+
+    def _selection_status(self) -> dict:
+        if self._algorithm is not None and hasattr(self._algorithm, "selection_status"):
+            return self._algorithm.selection_status()
+        return {"mode": "auto", "supported": False, "selected_track_id": None}
+
+    @staticmethod
+    def _restore_selection(old: dict | None, new_algorithm) -> None:
+        if (old and old.get("mode") == "manual" and old.get("anchor_x_m") is not None
+                and hasattr(new_algorithm, "select_target")):
+            new_algorithm.select_target(old["anchor_x_m"], old["anchor_y_m"])
 
     # ----------------------------- public API -----------------------------
     def status(self) -> dict:
@@ -134,6 +144,7 @@ class TrackingService(threading.Thread):
                 "last_update_age_s": ((time.time_ns() - self._last_step_ns) / 1e9
                                       if self._last_step_ns is not None else None),
                 "effective_engine": (latest or {}).get("details", {}).get("engine"),
+                "target_selection": self._selection_status(),
                 "latest": latest,
             }
             cfg = getattr(self._algorithm, "cfg", None)
@@ -147,7 +158,9 @@ class TrackingService(threading.Thread):
                 raise TrackerAlgorithmError("tracking is disabled")
             if not self.runnable:
                 raise TrackerAlgorithmError("tracking is unavailable: geometry is disabled")
+            old_selection = self._selection_status()
             new_algorithm = self._build_algorithm(name)
+            self._restore_selection(old_selection, new_algorithm)
             self._algorithm = new_algorithm
             self._algorithm_name = self.registry.normalize(name)
             self._revision += 1
@@ -169,14 +182,38 @@ class TrackingService(threading.Thread):
                 raise TrackerAlgorithmError("tracking is unavailable: geometry is disabled")
             if mode == "multi" and self._algorithm_name not in ("B", "D"):
                 raise TrackerAlgorithmError("multi target_mode currently supports built-in B/D only")
+            old_selection = self._selection_status()
             self.target_mode = mode
-            self._algorithm = self._build_algorithm(self._algorithm_name)
+            new_algorithm = self._build_algorithm(self._algorithm_name)
+            self._restore_selection(old_selection, new_algorithm)
+            self._algorithm = new_algorithm
             self._revision += 1
             self._pending.clear()
             self._last_result = None
             self._last_step_ns = None
             self._last_error = None
             self._state = "waiting"
+            return self.status()
+
+    def select_target(self, x_m: float, y_m: float, radar_id: str | None = None,
+                      slot: int | None = None) -> dict:
+        with self._lock:
+            if not self.enabled or not self.runnable or self._algorithm is None:
+                raise TrackerAlgorithmError("tracking is not running")
+            if not hasattr(self._algorithm, "select_target"):
+                raise TrackerAlgorithmError("manual target selection requires built-in B or D")
+            self._algorithm.select_target(x_m, y_m)
+            self._revision += 1
+            return self.status()
+
+    def clear_target_selection(self) -> dict:
+        with self._lock:
+            if not self.enabled or not self.runnable or self._algorithm is None:
+                raise TrackerAlgorithmError("tracking is not running")
+            if not hasattr(self._algorithm, "clear_selection"):
+                raise TrackerAlgorithmError("target selection requires built-in B or D")
+            self._algorithm.clear_selection()
+            self._revision += 1
             return self.status()
 
     def reset(self) -> dict:
@@ -211,6 +248,7 @@ class TrackingService(threading.Thread):
                 "effective_engine": (latest or {}).get("details", {}).get("engine"),
                 "steps": self._steps, "observations": self._observations,
                 "fallback_steps": self._fallback_steps, "last_error": self._last_error,
+                "target_selection": self._selection_status(),
                 "latest": latest,
             }
 

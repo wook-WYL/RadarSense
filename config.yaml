@@ -86,6 +86,13 @@ tracking:
   # missed frames instead of coasting at the old B1/A slot for the full 1 s timeout.
   prefer_dual_radar: true
   reacquire_after_missed_frames: 3
+  # Primary target selection: with no manual click, choose maximum recent motion amplitude.
+  # A manual click locks to the nearest candidate; after grace_frames missed it falls back
+  # to the nearest actively tracked neighbour. Can be changed at runtime via /api/tracking/select.
+  selection:
+    grace_frames: 2
+    motion_window_s: 1.5
+    switch_margin_m: 0.05
   # Separate tracking->gimbal bridge: predicted global point -> bearing -> PAN_SET.
   # Manual /api/gimbal/aim or /api/gimbal/stop pauses auto-follow; POST /api/gimbal/follow re-enables.
   gimbal_follow:

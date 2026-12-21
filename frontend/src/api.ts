@@ -57,6 +57,10 @@ export const setFollow = (enabled: boolean) =>
   request<Record<string, unknown>>("gimbal/follow", undefined, "POST", { enabled });
 export const setTrackingMode = (mode: "single" | "multi") =>
   request<Record<string, unknown>>("tracking/mode", undefined, "POST", { mode });
+export const selectTarget = (x_m: number, y_m: number) =>
+  request<Record<string, unknown>>("tracking/select", undefined, "POST", { x_m, y_m });
+export const clearTargetSelection = () =>
+  request<Record<string, unknown>>("tracking/clear_selection", undefined, "POST");
 export const stream = "/api/camera/stream";
 export const image = (p: Photo) => "/api/captures/" + p.capture_id;
 export const csv = (id: string) => "/api/sessions/" + id + "/export";

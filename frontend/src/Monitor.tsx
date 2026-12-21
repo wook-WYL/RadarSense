@@ -295,7 +295,7 @@ export default function Monitor({
   const model = replay ? exp?.meta.geometry : live.state?.geometry;
   const global = !view && model?.enabled;
 
-  const [selected, choose] = useState(""),
+  const [selected, chooseKey] = useState(""),
     [busy, lock] = useState(false),
     [notice, notify] = useState(""),
     [photo, setPhoto] = useState<Photo>();
@@ -315,6 +315,43 @@ export default function Monitor({
     : samples(live.frames);
   const items = allItems.filter((item) => !view || view === item.id);
   const dateNow = BigInt(live.now) * 1000000n;
+  const manualTracking = live.tracking?.target_selection?.mode === "manual";
+  async function choose(key: string) {
+    chooseKey(key);
+    if (replay || busy) return;
+    const item = allItems.find((x) => x.key === key);
+    const target = item?.target;
+    if (!item || !target || target.global_x_m == null || target.global_y_m == null) {
+      notify("该目标当前没有可用的全局坐标，无法锁定跟踪");
+      return;
+    }
+    lock(true);
+    notify("");
+    try {
+      await api.selectTarget(target.global_x_m, target.global_y_m);
+      notify("已锁定跟踪目标 " + key + "；消失后优先跟随最近目标");
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
+  async function clearTrackSelection() {
+    if (replay || busy) return;
+    lock(true);
+    notify("");
+    try {
+      await api.clearTargetSelection();
+      chooseKey("");
+      notify("已改为自动选择：优先跟踪变化幅度最大的目标");
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => notify(""), 4500);
@@ -419,6 +456,25 @@ export default function Monitor({
           <div className="heading">
             <h2>目标数据</h2>
             {!replay && !live.online && <small>数据连接中断，正在重连</small>}
+            {!replay && s?.tracking && (
+              <span
+                className="trackPick"
+                title="点击图中原始A/B目标或下方表格行即可锁定跟踪；选定的目标消失后会优先跟随邻近目标。清除选择后自动优先变化幅度最大的目标。"
+              >
+                <small>
+                  {manualTracking
+                    ? "已选跟踪目标"
+                    : "自动选择 · 变化幅度最大"}
+                </small>
+                <button
+                  type="button"
+                  disabled={!manualTracking || busy}
+                  onClick={() => clearTrackSelection()}
+                >
+                  清除选择
+                </button>
+              </span>
+            )}
           </div>
           <div className="scroll">
             <table>
