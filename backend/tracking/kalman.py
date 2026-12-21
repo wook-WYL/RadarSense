@@ -66,6 +66,8 @@ class CVKalmanConfig:
     init_velocity_std_m_s: float = 0.9
     init_focus_m: tuple[float, float] = (0.0, 3.0)
     max_missed_frames: int = 10
+    reacquire_after_missed_frames: int = 3
+    prefer_dual_radar: bool = True
     lookahead_s: float = 0.18
     radial_speed: RadialSpeedConfig = field(default_factory=RadialSpeedConfig)
 
@@ -85,6 +87,12 @@ class CVKalmanConfig:
         missed = raw.get("max_missed_frames", defaults.max_missed_frames)
         if isinstance(missed, bool) or not isinstance(missed, int) or not 0 <= missed <= 10000:
             raise TrackerAlgorithmError("tracking.max_missed_frames must be an integer in 0..10000")
+        reacquire = raw.get("reacquire_after_missed_frames", defaults.reacquire_after_missed_frames)
+        if isinstance(reacquire, bool) or not isinstance(reacquire, int) or not 0 <= reacquire <= 10000:
+            raise TrackerAlgorithmError("tracking.reacquire_after_missed_frames must be an integer in 0..10000")
+        prefer_dual = raw.get("prefer_dual_radar", defaults.prefer_dual_radar)
+        if not isinstance(prefer_dual, bool):
+            raise TrackerAlgorithmError("tracking.prefer_dual_radar must be true/false")
         focus = raw.get("init_focus_m")
         if focus is None:
             focus = (number("init_focus_x_m", -10000.0, 10000.0, defaults.init_focus_m[0]),
@@ -102,6 +110,8 @@ class CVKalmanConfig:
             init_velocity_std_m_s=number("init_velocity_std_m_s", 0.0, 1000.0),
             init_focus_m=(float(focus[0]), float(focus[1])),
             max_missed_frames=missed,
+            reacquire_after_missed_frames=reacquire,
+            prefer_dual_radar=prefer_dual,
             lookahead_s=number("lookahead_s", 0.0, 10.0),
             radial_speed=radial,
         )
@@ -173,9 +183,8 @@ class CVKalmanTracker:
             accepted = [(k, d2) for k, d2 in accepted if d2 <= self.cfg.gate_chi2 and math.isfinite(d2)]
             if accepted:
                 best_k, best_d2 = min(accepted, key=lambda item: item[1])
-                bx, by = obs[best_k].x_m, obs[best_k].y_m
-                cluster = [obs[k] for k, _ in accepted
-                           if math.hypot(obs[k].x_m - bx, obs[k].y_m - by) <= self.cfg.fusion_radius_m]
+                candidates = [obs[k] for k, _ in accepted]
+                cluster = self._cluster_around_seed(obs[best_k], candidates)
                 z_fused = np.array([sum(o.x_m for o in cluster) / len(cluster),
                                     sum(o.y_m for o in cluster) / len(cluster)])
                 m = len(cluster)
@@ -200,6 +209,25 @@ class CVKalmanTracker:
         self.P = P_pred
         self.missed_frames += 1
         reason = "no_observations" if not obs else "position_gate_rejected"
+        reacquire_after = self.cfg.reacquire_after_missed_frames
+        if (obs and reacquire_after > 0
+                and self.missed_frames >= reacquire_after
+                and self.missed_frames <= self.cfg.max_missed_frames):
+            # The selected slot/target is no longer where the old track expects
+            # it.  Single-target mode re-locks on the best currently visible
+            # target instead of coasting to the old position for the full
+            # max_missed_frames timeout.
+            missed_before = self.missed_frames
+            _, cluster = self._initial_cluster(obs)
+            self._initialize(cluster)
+            self.initialized = True
+            self.missed_frames = 0
+            self.status = "tracking"
+            self.updates += 1
+            details = self._assist(cluster, "reacquire")
+            details.update({"reacquired": True, "reacquire_missed_frames": missed_before})
+            return self._result(updated=True, reinitialized=True, used_measurements=len(cluster),
+                                used_radars=tuple(o.radar_id for o in cluster), details=details)
         if self.missed_frames > self.cfg.max_missed_frames:
             self.initialized = False
             self.x = np.zeros(4, dtype=float)
@@ -231,13 +259,50 @@ class CVKalmanTracker:
         ])
         return F @ self.x, F @ self.P @ F.T + q
 
+    def _cluster_around_seed(self, seed: Observation, candidates: list[Observation]) -> list[Observation]:
+        """At most one observation per radar may contribute to one fused update.
+
+        A single LD2450 can report several slots for the same reflection (or a
+        stale ghost).  Averaging two observations from that same radar is not
+        dual-radar fusion and made the fused point jump between slots.  Keep
+        the seed and, for each *other* radar, the nearest candidate inside the
+        fusion radius.
+        """
+        cluster = [seed]
+        seen = {seed.radar_id}
+        others = []
+        for o in candidates:
+            if o is seed or o.radar_id in seen:
+                continue
+            dist = math.hypot(o.x_m - seed.x_m, o.y_m - seed.y_m)
+            if dist <= self.cfg.fusion_radius_m:
+                others.append((dist, o))
+        for _, o in sorted(others, key=lambda item: item[0]):
+            if o.radar_id in seen:
+                continue
+            seen.add(o.radar_id)
+            cluster.append(o)
+        return cluster
+
     def _initial_cluster(self, obs: list[Observation]) -> tuple[int, list[Observation]]:
         fx, fy = self.cfg.init_focus_m
         dist_focus = [math.hypot(o.x_m - fx, o.y_m - fy) for o in obs]
-        best = min(range(len(obs)), key=lambda i: dist_focus[i])
-        bx, by = obs[best].x_m, obs[best].y_m
-        cluster = [o for o in obs if math.hypot(o.x_m - bx, o.y_m - by) <= self.cfg.fusion_radius_m]
-        return best, cluster
+        nearest = min(range(len(obs)), key=lambda i: dist_focus[i])
+        if not self.cfg.prefer_dual_radar:
+            return nearest, self._cluster_around_seed(obs[nearest], obs)
+        # Prefer a candidate corroborated by both radars (more trustworthy than
+        # a single-radar ghost).  Among equal support prefer the focused target.
+        best_key = None
+        best_index = nearest
+        best_cluster = None
+        for i, seed in enumerate(obs):
+            cluster = self._cluster_around_seed(seed, obs)
+            cx = sum(o.x_m for o in cluster) / len(cluster)
+            cy = sum(o.y_m for o in cluster) / len(cluster)
+            key = (-len(cluster), math.hypot(cx - fx, cy - fy), i)
+            if best_key is None or key < best_key:
+                best_key, best_index, best_cluster = key, i, cluster
+        return best_index, best_cluster or [obs[nearest]]
 
     def _initialize(self, cluster: list[Observation]) -> None:
         m = len(cluster)

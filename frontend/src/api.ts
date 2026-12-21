@@ -12,11 +12,19 @@ const errors: Record<number, string> = {
   503: "摄像头不可用",
   507: "存储空间不足",
 };
-async function request<T>(path: string, signal?: AbortSignal, method = "GET") {
+async function request<T>(
+  path: string,
+  signal?: AbortSignal,
+  method = "GET",
+  payload?: unknown,
+) {
   const timeout = AbortSignal.timeout(15000);
   const r = await fetch("/api/" + path, {
     method,
     cache: "no-store",
+    headers:
+      payload === undefined ? undefined : { "Content-Type": "application/json" },
+    body: payload === undefined ? undefined : JSON.stringify(payload),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const body = await r.text();
@@ -45,6 +53,10 @@ export const record = (active: boolean) =>
   );
 export const capture = () =>
   request<Photo>("camera/capture", undefined, "POST");
+export const setFollow = (enabled: boolean) =>
+  request<Record<string, unknown>>("gimbal/follow", undefined, "POST", { enabled });
+export const setTrackingMode = (mode: "single" | "multi") =>
+  request<Record<string, unknown>>("tracking/mode", undefined, "POST", { mode });
 export const stream = "/api/camera/stream";
 export const image = (p: Photo) => "/api/captures/" + p.capture_id;
 export const csv = (id: string) => "/api/sessions/" + id + "/export";

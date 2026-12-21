@@ -63,6 +63,10 @@ tracking:
   # D: same CV-Kalman + conservative radial-speed EKF assist, auto-falls back to B per step.
   # Runtime switch (until restart): POST /api/tracking/algorithm {"algorithm":"B"|"D"}.
   algorithm: B
+  # single = one primary target only (default, no multi-target recognition); multi = experimental
+  # multi-track mode for built-in B/D, can be switched at runtime with POST /api/tracking/mode.
+  target_mode: single
+  max_tracks: 3
   rate_hz: 10.0
   poll_hz: 50.0
   max_frame_age_s: 0.5
@@ -76,6 +80,12 @@ tracking:
   init_focus_x_m: 0.0
   init_focus_y_m: 3.0
   max_missed_frames: 10
+  # Single-target hygiene: at most one observation per radar contributes to a fused update;
+  # prefer a dual-radar corroborated candidate at (re)initialization; if the followed target
+  # disappears and another observation is outside the position gate, re-lock after this many
+  # missed frames instead of coasting at the old B1/A slot for the full 1 s timeout.
+  prefer_dual_radar: true
+  reacquire_after_missed_frames: 3
   # Separate tracking->gimbal bridge: predicted global point -> bearing -> PAN_SET.
   # Manual /api/gimbal/aim or /api/gimbal/stop pauses auto-follow; POST /api/gimbal/follow re-enables.
   gimbal_follow:
@@ -85,6 +95,10 @@ tracking:
     rate_hz: 20.0
     hold_ms: 300
     max_track_age_s: 0.5
+    # Bearing low-pass + deadband to suppress residual AB-fusion/covariance jitter.
+    smoothing_alpha: 0.35
+    deadband_deg: 0.5
+    reset_jump_deg: 30.0
   # Used only by D. Values are conservative placeholders until on-site calibration.
   radial_speed:
     enabled: true

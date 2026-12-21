@@ -461,6 +461,18 @@ footer {
   min-width: 7.4em;
   height: 2.5em;
 }
+.controls label.mode {
+  gap: 0.4em;
+}
+.controls label.mode select {
+  height: 2.05em;
+  padding: 0 0.45em;
+  border-radius: 9px;
+  font-size: 0.9em;
+}
+[role="switch"]:not(:disabled) {
+  cursor: pointer;
+}
 .timeline input {
   flex: 1;
   min-width: 50px;

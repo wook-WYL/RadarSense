@@ -54,6 +54,8 @@ class TrackResult:
     predicted_x_m: float | None = None
     predicted_y_m: float | None = None
     details: dict = field(default_factory=dict)
+    track_id: int | None = None
+    tracks: list["TrackResult"] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

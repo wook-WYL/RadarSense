@@ -44,6 +44,8 @@ export type TrackResult = {
   used_radars?: string[];
   predicted_x_m?: number | null;
   predicted_y_m?: number | null;
+  track_id?: number | null;
+  tracks?: TrackResult[];
   details?: {
     engine?: string;
     fallback_reason?: string | null;
@@ -56,6 +58,7 @@ export type TrackLive = {
   revision: number;
   state: string;
   algorithm: string;
+  target_mode?: string;
   available_algorithms?: string[];
   lookahead_s?: number;
   effective_engine?: string | null;
@@ -65,12 +68,25 @@ export type TrackLive = {
   last_error?: string | null;
   latest: TrackResult | null;
 };
+export type GimbalFollowState = {
+  state: string;
+  enabled: boolean;
+  runnable?: boolean;
+  reason?: string | null;
+  commands?: number;
+  last_bearing_deg?: number | null;
+  last_raw_bearing_deg?: number | null;
+  last_action_age_s?: number | null;
+  smoothing_alpha?: number;
+  deadband_deg?: number;
+};
 export type Status = {
   geometry?: Geometry;
   radars: Partial<Record<ID, Device>>;
   camera: Device;
   gimbal: Device;
   tracking?: TrackLive;
+  gimbal_follow?: GimbalFollowState;
   recording: {
     recording: boolean;
     session_id: string | null;

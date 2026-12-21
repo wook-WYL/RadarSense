@@ -326,6 +326,35 @@ export default function Monitor({
         .getElementById("row" + selected)
         ?.scrollIntoView({ block: "nearest" });
   }, [selected]);
+  async function toggleFollow() {
+    if (replay || busy || !s) return;
+    lock(true);
+    notify("");
+    try {
+      const next = !s.gimbal_follow?.enabled;
+      await api.setFollow(next);
+      notify(next ? "自动联动已恢复" : "自动联动已暂停，云台收到 STOP");
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
+  async function switchTargetMode(mode: string) {
+    if (replay || busy || !s || (mode !== "single" && mode !== "multi")) return;
+    lock(true);
+    notify("");
+    try {
+      await api.setTrackingMode(mode);
+      notify(mode === "multi" ? "已切换到多目标模式（实验）" : "已切换到单目标模式");
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
   async function post(shoot: boolean) {
     if (replay || busy) return;
     lock(true);
@@ -467,9 +496,28 @@ export default function Monitor({
           ))}
           <Info name="相机" d={cam} />
           <Info name="云台" d={s?.gimbal} />
-          <label title="尚未接入云台控制">
+          <label title="跟踪自动驱动云台；手动 aim/stop 后会暂停，可在此恢复或暂停">
             自动联动
-            <button disabled role="switch" aria-checked="false" />
+            <button
+              role="switch"
+              aria-checked={!!s?.gimbal_follow?.enabled}
+              aria-label="自动云台联动"
+              title={s?.gimbal_follow?.reason ?? undefined}
+              disabled={!s || busy || !s.gimbal_follow?.runnable}
+              onClick={() => toggleFollow()}
+            />
+          </label>
+          <label className="mode" title="单目标为默认；多目标为实验模式，紫色点会显示所有已确认航迹">
+            目标
+            <select
+              aria-label="目标跟踪模式"
+              value={s?.tracking?.target_mode ?? "single"}
+              disabled={!s || busy || !s.tracking || s.tracking.state === "disabled"}
+              onChange={(e) => switchTargetMode(e.target.value)}
+            >
+              <option value="single">单目标</option>
+              <option value="multi">多目标</option>
+            </select>
           </label>
           <button disabled={!connected || busy} onClick={() => post(true)}>
             <Camera />

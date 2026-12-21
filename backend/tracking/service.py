@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from .base import TrackerAlgorithm, TrackerAlgorithmError
 from .models import Observation, TrackResult
+from .multi import MultiTargetTracker
 from .registry import AlgorithmRegistry, default_registry
 
 
@@ -26,6 +27,7 @@ def _finite_number(value) -> bool:
 class TrackingServiceConfig:
     enabled: bool = False
     algorithm: str = "B"
+    target_mode: str = "single"
     rate_hz: float = 10.0
     poll_hz: float = 50.0
     max_frame_age_s: float = 0.5
@@ -42,6 +44,10 @@ class TrackingServiceConfig:
         algorithm = raw.get("algorithm", d.algorithm)
         if not isinstance(algorithm, str) or not algorithm.strip():
             raise TrackerAlgorithmError("tracking.algorithm 必须是非空字符串")
+        target_mode = raw.get("target_mode", d.target_mode)
+        if not isinstance(target_mode, str) or target_mode.strip().lower() not in ("single", "multi"):
+            raise TrackerAlgorithmError("tracking.target_mode 仅支持 single 或 multi")
+        target_mode = target_mode.strip().lower()
 
         def number(key, low, high):
             value = raw.get(key, getattr(d, key))
@@ -52,6 +58,7 @@ class TrackingServiceConfig:
         return cls(
             enabled=raw.get("enabled", d.enabled),
             algorithm=algorithm.strip(),
+            target_mode=target_mode,
             rate_hz=number("rate_hz", 0.1, 1000.0),
             poll_hz=number("poll_hz", 1.0, 1000.0),
             max_frame_age_s=number("max_frame_age_s", 0.01, 60.0),
@@ -73,6 +80,7 @@ class TrackingService(threading.Thread):
         self.enabled = self.cfg.enabled
         self._algorithm: TrackerAlgorithm | None = None
         self._algorithm_name = self.registry.normalize(self.cfg.algorithm)
+        self.target_mode = self.cfg.target_mode
         self._pending: list[Observation] = []
         self._last_seen: dict[str, tuple] = {}
         self._last_result: TrackResult | None = None
@@ -91,9 +99,21 @@ class TrackingService(threading.Thread):
             self._state = "unavailable"
             self._last_error = "geometry is disabled; tracking needs global_x_m/global_y_m targets"
             return
-        self._algorithm = self.registry.create(self.cfg.algorithm, self.raw_cfg)
+        self._algorithm = self._build_algorithm(self.cfg.algorithm)
         self.runnable = True
         self._state = "waiting"
+
+    def _build_algorithm(self, name: str):
+        normalized = self.registry.normalize(name)
+        if self.target_mode == "multi":
+            if normalized not in ("B", "D"):
+                raise TrackerAlgorithmError("multi target_mode currently supports built-in B/D only")
+            return MultiTargetTracker(
+                self.raw_cfg,
+                lambda: self.registry.create(normalized, self.raw_cfg),
+                normalized,
+            )
+        return self.registry.create(name, self.raw_cfg)
 
     # ----------------------------- public API -----------------------------
     def status(self) -> dict:
@@ -102,7 +122,7 @@ class TrackingService(threading.Thread):
             result = {
                 "revision": self._revision,
                 "state": self._state, "enabled": self.enabled, "runnable": self.runnable,
-                "algorithm": self._algorithm_name,
+                "algorithm": self._algorithm_name, "target_mode": self.target_mode,
                 "available_algorithms": self.registry.names(),
                 "rate_hz": self.cfg.rate_hz, "poll_hz": self.cfg.poll_hz,
                 "lookahead_s": self.cfg.lookahead_s,
@@ -127,9 +147,30 @@ class TrackingService(threading.Thread):
                 raise TrackerAlgorithmError("tracking is disabled")
             if not self.runnable:
                 raise TrackerAlgorithmError("tracking is unavailable: geometry is disabled")
-            new_algorithm = self.registry.create(name, self.raw_cfg)
+            new_algorithm = self._build_algorithm(name)
             self._algorithm = new_algorithm
             self._algorithm_name = self.registry.normalize(name)
+            self._revision += 1
+            self._pending.clear()
+            self._last_result = None
+            self._last_step_ns = None
+            self._last_error = None
+            self._state = "waiting"
+            return self.status()
+
+    def set_target_mode(self, mode: str) -> dict:
+        if not isinstance(mode, str) or mode.strip().lower() not in ("single", "multi"):
+            raise TrackerAlgorithmError("target_mode must be 'single' or 'multi'")
+        mode = mode.strip().lower()
+        with self._lock:
+            if not self.enabled:
+                raise TrackerAlgorithmError("tracking is disabled")
+            if not self.runnable:
+                raise TrackerAlgorithmError("tracking is unavailable: geometry is disabled")
+            if mode == "multi" and self._algorithm_name not in ("B", "D"):
+                raise TrackerAlgorithmError("multi target_mode currently supports built-in B/D only")
+            self.target_mode = mode
+            self._algorithm = self._build_algorithm(self._algorithm_name)
             self._revision += 1
             self._pending.clear()
             self._last_result = None
@@ -162,6 +203,7 @@ class TrackingService(threading.Thread):
             return {
                 "type": "tracking", "revision": self._revision,
                 "state": self._state, "algorithm": self._algorithm_name,
+                "target_mode": self.target_mode,
                 "last_update_age_s": ((now - self._last_step_ns) / 1e9
                                       if self._last_step_ns is not None else None),
                 "available_algorithms": self.registry.names(),

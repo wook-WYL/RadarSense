@@ -40,6 +40,9 @@ class GimbalFollowConfig:
     rate_hz: float = 20.0
     hold_ms: int = 300
     max_track_age_s: float = 0.5
+    smoothing_alpha: float = 0.35
+    deadband_deg: float = 0.5
+    reset_jump_deg: float = 30.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping | None) -> "GimbalFollowConfig":
@@ -63,6 +66,12 @@ class GimbalFollowConfig:
             hold_ms=hold,
             max_track_age_s=_number(raw.get("max_track_age_s", d.max_track_age_s), 0.05, 5.0,
                                     "tracking.gimbal_follow.max_track_age_s"),
+            smoothing_alpha=_number(raw.get("smoothing_alpha", d.smoothing_alpha), 0.05, 1.0,
+                                    "tracking.gimbal_follow.smoothing_alpha"),
+            deadband_deg=_number(raw.get("deadband_deg", d.deadband_deg), 0.0, 30.0,
+                                 "tracking.gimbal_follow.deadband_deg"),
+            reset_jump_deg=_number(raw.get("reset_jump_deg", d.reset_jump_deg), 0.1, 180.0,
+                                   "tracking.gimbal_follow.reset_jump_deg"),
         )
 
     def to_dict(self) -> dict:
@@ -86,6 +95,8 @@ class GimbalFollowBridge(threading.Thread):
         self._reason = None if self._enabled else (
             "disabled by config" if self.runnable else "tracking or gimbal is unavailable")
         self._last_bearing = None
+        self._last_raw_bearing = None
+        self._smoothed_bearing = None
         self._last_x_m = None
         self._last_y_m = None
         self._last_action_ns = None
@@ -105,6 +116,10 @@ class GimbalFollowBridge(threading.Thread):
                 "configured_enabled": self.cfg.enabled, "runnable": self.runnable,
                 "reason": self._reason,
                 "last_bearing_deg": self._last_bearing,
+                "last_raw_bearing_deg": self._last_raw_bearing,
+                "smoothing_alpha": self.cfg.smoothing_alpha,
+                "deadband_deg": self.cfg.deadband_deg,
+                "reset_jump_deg": self.cfg.reset_jump_deg,
                 "last_input_x_m": self._last_x_m, "last_input_y_m": self._last_y_m,
                 "last_action_age_s": ((now - self._last_action_ns) / 1e9
                                       if self._last_action_ns is not None else None),
@@ -122,6 +137,8 @@ class GimbalFollowBridge(threading.Thread):
             self._state = "paused"
             self._reason = reason
             self._had_target = False
+            self._smoothed_bearing = None
+            self._last_raw_bearing = None
         if self.gimbal is not None:
             self.gimbal.clear_target()
         return self.status()
@@ -145,8 +162,35 @@ class GimbalFollowBridge(threading.Thread):
         with self._lock:
             had = self._had_target
             self._had_target = False
+            self._smoothed_bearing = None
+            self._last_raw_bearing = None
         if had:
             self.gimbal.clear_target()
+
+    @staticmethod
+    def _wrap(angle: float) -> float:
+        return ((angle + 180.0) % 360.0) - 180.0
+
+    def _smooth(self, raw: float) -> float:
+        """Low-pass the bearing for camera stability with a small deadband.
+
+        A large jump (reinitialized/reacquired target) resets the filter so the
+        camera does not sweep slowly through unrelated angles.
+        """
+        cfg = self.cfg
+        if self._smoothed_bearing is None:
+            out = self._wrap(raw)
+        else:
+            delta = self._wrap(raw - self._smoothed_bearing)
+            if abs(delta) >= cfg.reset_jump_deg:
+                out = self._wrap(raw)
+            elif abs(delta) <= cfg.deadband_deg:
+                out = self._smoothed_bearing
+            else:
+                out = self._wrap(self._smoothed_bearing + cfg.smoothing_alpha * delta)
+        self._smoothed_bearing = out
+        self._last_raw_bearing = self._wrap(raw)
+        return out
 
     def run(self) -> None:
         if not self.runnable:
@@ -202,6 +246,7 @@ class GimbalFollowBridge(threading.Thread):
             bearing = 0.0
         else:
             bearing = math.degrees(math.atan2(dx, dy))
+        bearing = self._smooth(bearing)
         try:
             self.gimbal.set_target_bearing(bearing, self.cfg.hold_ms)
         except GimbalError as exc:

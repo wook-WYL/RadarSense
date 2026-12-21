@@ -86,16 +86,80 @@ class BBaselineTests(unittest.TestCase):
         self.assertAlmostEqual(result.y_m, before[1] + before[3] * 0.1, places=12)
         self.assertEqual(result.details["engine"], "B")
 
-    def test_initialization_uses_focus_and_fusion_radius(self):
+    def test_initialization_uses_focus_and_only_one_observation_per_radar(self):
         tracker = CVKalmanTracker({})
         result = tracker.update([
             observation("A", 0.2, 3.1),
             observation("A", 0.25, 2.95),
             observation("B", 2.5, 2.5),
         ], 0.1)
+        # Two A slots are ghost/duplicate candidates, not two radars: never average them.
+        self.assertEqual(result.used_measurements, 1)
+        self.assertEqual(result.used_radars, ("A",))
+        self.assertAlmostEqual(result.x_m, 0.2, places=12)
+        self.assertAlmostEqual(result.y_m, 3.1, places=12)
+
+    def test_prefers_dual_radar_corroborated_candidate_over_single_ghost(self):
+        tracker = CVKalmanTracker({})
+        result = tracker.update([
+            observation("A", 0.0, 3.0),          # near focus, but only one radar
+            observation("A", 0.80, 3.0),        # real person seen by both radars
+            observation("B", 0.83, 3.01),
+        ], 0.1)
         self.assertEqual(result.used_measurements, 2)
-        self.assertAlmostEqual(result.x_m, 0.225, places=12)
-        self.assertAlmostEqual(result.y_m, 3.025, places=12)
+        self.assertEqual(set(result.used_radars), {"A", "B"})
+        self.assertAlmostEqual(result.x_m, 0.815, places=12)
+        self.assertAlmostEqual(result.y_m, 3.005, places=12)
+        # preference can be disabled to reproduce the old focus-only choice
+        plain = CVKalmanTracker({"prefer_dual_radar": False})
+        res = plain.update([observation("A", 0.0, 3.0),
+                            observation("A", 0.8, 3.0), observation("B", 0.83, 3.01)], 0.1)
+        self.assertEqual(res.used_radars, ("A",))
+        self.assertAlmostEqual(res.x_m, 0.0, places=12)
+
+    def test_duplicate_same_radar_slots_do_not_pull_update(self):
+        tracker = CVKalmanTracker({})
+        tracker.update([observation("A", 0.1, 3.0), observation("B", 0.11, 3.0)], 0.1)
+        result = tracker.update([
+            observation("A", 0.2, 3.0), observation("A", 0.48, 3.0),
+            observation("B", 0.205, 3.0), observation("B", 0.50, 3.0),
+        ], 0.1)
+        self.assertEqual(result.used_measurements, 2)
+        self.assertEqual(set(result.used_radars), {"A", "B"})
+        self.assertGreater(result.x_m, 0.17)
+        self.assertLess(result.x_m, 0.24)
+
+    def test_slot_rename_does_not_break_continuous_track(self):
+        tracker = CVKalmanTracker({})
+        tracker.update([observation("B", 0.1, 3.0, slot=1)], 0.1)
+        result = tracker.update([observation("B", 0.2, 3.0, slot=2)], 0.1)  # B1 -> B2 label
+        self.assertEqual(result.status, "tracking")
+        self.assertTrue(result.updated)
+        self.assertFalse(result.reinitialized)
+        self.assertEqual(result.used_radars, ("B",))
+        self.assertGreater(result.x_m, 0.15)
+        self.assertLess(result.x_m, 0.20)
+        self.assertAlmostEqual(result.y_m, 3.0, places=2)
+
+    def test_reacquires_new_location_after_three_missed_frames(self):
+        tracker = CVKalmanTracker({"reacquire_after_missed_frames": 3})
+        tracker.update([observation("B", 0.1, 3.0, slot=1)], 0.1)
+        results = [tracker.update([observation("B", 1.2, 3.0, slot=2)], 0.1) for _ in range(3)]
+        self.assertFalse(results[0].reinitialized)
+        self.assertEqual(results[0].status, "coasting")
+        self.assertEqual(results[1].status, "coasting")
+        self.assertTrue(results[2].reinitialized)
+        self.assertTrue(results[2].updated)
+        self.assertAlmostEqual(results[2].x_m, 1.2, places=12)
+        self.assertEqual(results[2].used_radars, ("B",))
+        self.assertEqual(results[2].details["reacquired"], True)
+        # Disabled (0) keeps the original MATLAB full-timeout behavior.
+        old = CVKalmanTracker({"reacquire_after_missed_frames": 0})
+        old.update([observation("B", 0.1, 3.0)], 0.1)
+        for _ in range(3):
+            r = old.update([observation("B", 1.2, 3.0)], 0.1)
+        self.assertEqual(r.status, "coasting")
+        self.assertFalse(r.reinitialized)
 
     def test_predict_and_validation(self):
         tracker = CVKalmanTracker({})
@@ -177,17 +241,18 @@ class DRadialSpeedTests(unittest.TestCase):
         self.assertEqual(len(rd.details["speed_measurements_rejected"]), 2)
         self.assertEqual(rb.status, "tracking")
 
-    def test_partial_speed_use_and_duplicate_radar_guard(self):
+    def test_partial_speed_use_ignores_duplicate_same_radar_observation(self):
         d = RadialSpeedCVKalman({})
         obs = [truth_observation("A", 0.0),
                Observation("B", 0.1, 3.0, B[0], B[1], None),  # no speed on B
-               Observation("A", 0.1005, 3.0005, A[0], A[1], 0.2)]  # duplicate radar
+               Observation("A", 0.1005, 3.0005, A[0], A[1], 0.2)]  # duplicate radar slot
         result = d.update(obs, 0.1)
         self.assertEqual(result.details["engine"], "D")
         self.assertEqual(result.details["speed_measurements_used"], 1)
+        self.assertEqual(result.used_measurements, 2)
+        self.assertEqual(set(result.used_radars), {"A", "B"})
         reasons = [r["reason"] for r in result.details["speed_measurements_rejected"]]
-        self.assertIn("speed_missing", reasons)
-        self.assertIn("duplicate_radar_speed", reasons)
+        self.assertEqual(reasons, ["speed_missing"])
 
     def test_invalid_speed_shapes_never_raise(self):
         d = RadialSpeedCVKalman({})

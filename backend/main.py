@@ -190,6 +190,17 @@ def create_app(cfg):
         except TrackerAlgorithmError as exc:
             raise HTTPException(422, str(exc))
 
+    @app.post("/api/tracking/mode")
+    def tracking_mode(payload: dict = Body(...)):
+        if tracking is None:
+            raise HTTPException(503, "tracking service unavailable")
+        if "mode" not in payload:
+            raise HTTPException(422, "mode required")
+        try:
+            return tracking.set_target_mode(payload["mode"])
+        except TrackerAlgorithmError as exc:
+            raise HTTPException(422, str(exc))
+
     @app.post("/api/tracking/reset")
     def tracking_reset():
         if tracking is None:

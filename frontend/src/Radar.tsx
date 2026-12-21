@@ -487,27 +487,36 @@ function Unified({
               </g>
             );
           })}
-          {track?.latest?.initialized &&
-            track.latest.x_m != null &&
-            track.latest.y_m != null &&
-            Number.isFinite(track.latest.x_m) &&
-            Number.isFinite(track.latest.y_m) &&
-            (() => {
-              const tr = track.latest!;
+          {(() => {
+            const latest = track?.latest;
+            const list = (latest?.tracks?.length ? latest.tracks : latest ? [latest] : []).filter(
+              (tr) =>
+                tr.initialized &&
+                tr.x_m != null &&
+                tr.y_m != null &&
+                Number.isFinite(tr.x_m) &&
+                Number.isFinite(tr.y_m),
+            );
+            return list.map((tr, index) => {
               const fx = tr.x_m! * scale,
                 fy = -tr.y_m! * scale;
               const [tx, ty] = place(fx, fy);
               const used = new Set(tr.used_radars ?? []);
               const dual = used.has("A") && used.has("B");
               const engine = tr.details?.engine ?? tr.algorithm;
+              const suffix = tr.track_id != null ? " #" + tr.track_id : "";
               return (
                 <g
+                  key={tr.track_id ?? "primary-" + index}
                   className={"fusion " + tr.status}
                   data-fused="true"
-                  aria-label="融合位置"
+                  data-track-id={tr.track_id ?? undefined}
+                  aria-label={"融合位置" + suffix}
                 >
                   <title>
-                    {"融合位置（跟踪器估计） · X " +
+                    {"融合位置（跟踪器估计）" +
+                      suffix +
+                      " · X " +
                       tr.x_m!.toFixed(3) +
                       " m · Y " +
                       tr.y_m!.toFixed(3) +
@@ -527,6 +536,10 @@ function Unified({
                       (tr.used_measurements ?? 0) +
                       " · 算法 " +
                       engine +
+                      " · 模式 " +
+                      (track?.target_mode ?? "single") +
+                      " · 航迹 " +
+                      (tr.track_id ?? "primary") +
                       (tr.status === "coasting" ? " · 预测滑行" : "")}
                   </title>
                   <circle
@@ -559,11 +572,12 @@ function Unified({
                     opacity=".6"
                   />
                   <text className="fusion-label" x={tx} y={ty + 5}>
-                    {dual ? "融合 A+B" : "融合位置"}
+                    {(dual ? "融合 A+B" : "融合位置") + suffix}
                   </text>
                 </g>
               );
-            })()}
+            });
+          })()}
         </svg>
       </div>
       <div className="spaceKey">
