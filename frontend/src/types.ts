@@ -26,11 +26,51 @@ export type Device = {
   age_s: number | null;
   timestamp_ns: bigint | null;
 };
+export type TrackResult = {
+  algorithm: string;
+  status: string;
+  initialized: boolean;
+  updated: boolean;
+  reinitialized?: boolean;
+  x_m: number | null;
+  y_m: number | null;
+  vx_m_s: number | null;
+  vy_m_s: number | null;
+  speed_m_s: number | null;
+  position_std_m?: number | null;
+  velocity_std_m_s?: number | null;
+  missed_frames?: number;
+  used_measurements?: number;
+  used_radars?: string[];
+  predicted_x_m?: number | null;
+  predicted_y_m?: number | null;
+  details?: {
+    engine?: string;
+    fallback_reason?: string | null;
+    speed_measurements_used?: number;
+    [key: string]: unknown;
+  };
+};
+export type TrackLive = {
+  type?: string;
+  revision: number;
+  state: string;
+  algorithm: string;
+  available_algorithms?: string[];
+  lookahead_s?: number;
+  effective_engine?: string | null;
+  steps?: number;
+  observations?: number;
+  fallback_steps?: number;
+  last_error?: string | null;
+  latest: TrackResult | null;
+};
 export type Status = {
   geometry?: Geometry;
   radars: Partial<Record<ID, Device>>;
   camera: Device;
   gimbal: Device;
+  tracking?: TrackLive;
   recording: {
     recording: boolean;
     session_id: string | null;

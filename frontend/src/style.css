@@ -10,6 +10,7 @@
   font-variant-numeric: tabular-nums;
   --a: #15805d;
   --b: #c38c20;
+  --fusion: #6d4ee8;
   --line: #e5e7eb;
   --pad: clamp(18px, 1.2vw, 24px);
   --gap: clamp(14px, 1vw, 20px);
@@ -287,6 +288,17 @@ label {
 }
 .dot:hover circle {
   stroke: currentColor;
+}
+.space .fusion {
+  pointer-events: none;
+}
+.space .fusion.coasting {
+  opacity: 0.62;
+}
+.space .fusion-label {
+  font-size: 18px;
+  font-weight: 750;
+  fill: var(--fusion);
 }
 .legend,
 .fan small {
@@ -766,7 +778,8 @@ aside a {
 }
 .spaceKey {
   display: flex;
-  gap: 1.5em;
+  flex-wrap: wrap;
+  gap: 0.2em 1.5em;
   align-items: center;
   font-size: 0.86rem;
   padding: 0.25em 0.8em 0.2em;
@@ -790,6 +803,13 @@ aside a {
 .spaceKey span:nth-child(3)::before {
   background: #e5f6ed;
   box-shadow: inset 0 0 0 1px #9dcfbd;
+}
+.spaceKey .fusionKey::before {
+  background: var(--fusion);
+  border-radius: 2px;
+  width: 0.78em;
+  height: 0.78em;
+  transform: rotate(45deg);
 }
 .spaceKey span:last-child {
   margin-left: auto;

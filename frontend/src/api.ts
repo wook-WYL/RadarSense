@@ -1,5 +1,5 @@
 import { parse } from "lossless-json";
-import type { Status, Frame, Photo, Session, Experiment } from "./types";
+import type { Status, Frame, Photo, Session, Experiment, TrackLive } from "./types";
 import { offset } from "./playback";
 export const decode = <T>(text: string) =>
   parse(text, undefined, {
@@ -105,6 +105,44 @@ export function listen(
       if (!stopped) {
         delay = 500;
         frame(decode<Frame>(e.data));
+      }
+    };
+    ws.onclose = () => {
+      if (!stopped) {
+        online(false);
+        timer = window.setTimeout(connect, delay);
+        delay = Math.min(8000, delay * 2);
+      }
+    };
+  }
+  connect();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    ws.close();
+  };
+}
+export function listenTracking(
+  snapshot: (t: TrackLive) => void,
+  online: (v: boolean) => void,
+) {
+  let stopped = false,
+    ws: WebSocket,
+    timer = 0,
+    delay = 500;
+  function connect() {
+    ws = new WebSocket(
+      (location.protocol === "https:" ? "wss://" : "ws://") +
+        location.host +
+        "/ws/tracking",
+    );
+    ws.onopen = () => {
+      if (!stopped) online(true);
+    };
+    ws.onmessage = (e) => {
+      if (!stopped) {
+        delay = 500;
+        snapshot(decode<TrackLive>(e.data));
       }
     };
     ws.onclose = () => {

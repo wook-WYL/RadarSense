@@ -78,6 +78,7 @@ class TrackingService(threading.Thread):
         self._last_result: TrackResult | None = None
         self._last_step_ns: int | None = None
         self._last_error: str | None = None
+        self._revision = 0
         self._steps = 0
         self._observations = 0
         self._frames_seen = 0
@@ -99,6 +100,7 @@ class TrackingService(threading.Thread):
         with self._lock:
             latest = self._last_result.to_dict() if self._last_result is not None else None
             result = {
+                "revision": self._revision,
                 "state": self._state, "enabled": self.enabled, "runnable": self.runnable,
                 "algorithm": self._algorithm_name,
                 "available_algorithms": self.registry.names(),
@@ -128,6 +130,7 @@ class TrackingService(threading.Thread):
             new_algorithm = self.registry.create(name, self.raw_cfg)
             self._algorithm = new_algorithm
             self._algorithm_name = self.registry.normalize(name)
+            self._revision += 1
             self._pending.clear()
             self._last_result = None
             self._last_step_ns = None
@@ -140,6 +143,7 @@ class TrackingService(threading.Thread):
             if not self.runnable or self._algorithm is None:
                 raise TrackerAlgorithmError("tracking is not running")
             self._algorithm.reset()
+            self._revision += 1
             self._pending.clear()
             self._last_result = None
             self._last_step_ns = None
@@ -149,6 +153,24 @@ class TrackingService(threading.Thread):
             self._last_error = None
             self._state = "waiting"
             return self.status()
+
+    def live_snapshot(self) -> dict:
+        """Small revision-stamped payload for live clients (WS /ws/tracking)."""
+        with self._lock:
+            latest = self._last_result.to_dict() if self._last_result is not None else None
+            now = time.time_ns()
+            return {
+                "type": "tracking", "revision": self._revision,
+                "state": self._state, "algorithm": self._algorithm_name,
+                "last_update_age_s": ((now - self._last_step_ns) / 1e9
+                                      if self._last_step_ns is not None else None),
+                "available_algorithms": self.registry.names(),
+                "lookahead_s": self.cfg.lookahead_s,
+                "effective_engine": (latest or {}).get("details", {}).get("engine"),
+                "steps": self._steps, "observations": self._observations,
+                "fallback_steps": self._fallback_steps, "last_error": self._last_error,
+                "latest": latest,
+            }
 
     # ----------------------------- thread body -----------------------------
     def run(self) -> None:
@@ -171,6 +193,7 @@ class TrackingService(threading.Thread):
                             result = self._algorithm.update(observations, dt)
                             self._last_result = result
                             self._last_step_ns = time.time_ns()
+                            self._revision += 1
                             self._steps += 1
                             self._observations += len(observations)
                             self._state = "running"

@@ -21,6 +21,7 @@ import {
   type Status,
   type Player,
   type Photo,
+  type TrackLive,
 } from "./types";
 import {
   samples,
@@ -98,6 +99,7 @@ function useLive(active: boolean) {
   const [state, set] = useState<Status>(),
     [frames, update] = useState<Frame[]>([]),
     [online, connect] = useState(false);
+  const [tracking, setTracking] = useState<TrackLive>();
   const [start, setStart] = useState<bigint>(),
     [now, clock] = useState(Date.now());
   const seq = useRef(0);
@@ -141,6 +143,12 @@ function useLive(active: boolean) {
         }
       },
     );
+    const closeTracking = api.listenTracking(
+      (snapshot) => setTracking(snapshot),
+      (v) => {
+        if (!v) setTracking(undefined);
+      },
+    );
     refresh();
     const poll = setInterval(refresh, 2000);
     const timer = setInterval(() => {
@@ -159,6 +167,8 @@ function useLive(active: boolean) {
       clearInterval(poll);
       clearInterval(timer);
       close();
+      closeTracking();
+      setTracking(undefined);
     };
   }, [active]);
   return {
@@ -170,6 +180,7 @@ function useLive(active: boolean) {
     frames: frames.filter(
       (f) => state?.radars[f.radar_id]?.state === "connected",
     ),
+    tracking,
   };
 }
 function Info({
@@ -346,6 +357,7 @@ export default function Monitor({
       <main className="monitor">
         <Radar
           {...{ items, selected, choose, view, setView, model }}
+          track={replay ? undefined : live.tracking}
           legacy={!!(replay && exp && !model)}
         />
         <section className="camera">

@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from .camera import Camera
 from .geometry import geometry
 from .gimbal import GimbalError
+from .gimbal_follow import GimbalFollowBridge, GimbalFollowError
 from .gimbal_service import GimbalService
 from .radar import Radar
 from .storage import Store, rows, export
@@ -34,7 +35,7 @@ def create_app(cfg):
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, camera, radars, gimbal, tracking
+        nonlocal store, camera, radars, gimbal, tracking, gimbal_follow
         fd = os.open(ROOT, os.O_RDONLY)
         started = []
         try:
@@ -63,6 +64,9 @@ def create_app(cfg):
             tracking = TrackingService(cfg.get("tracking"), model, radars)
             if tracking.runnable:
                 started.append(tracking)
+            gimbal_follow = GimbalFollowBridge((cfg.get("tracking") or {}).get("gimbal_follow"), tracking, gimbal)
+            if gimbal_follow.runnable:
+                started.append(gimbal_follow)
             for w in started:
                 w.start()
             app.state.workers = started
@@ -77,7 +81,7 @@ def create_app(cfg):
                 await asyncio.to_thread(store.stop)
             os.close(fd)
 
-    store = camera = radars = gimbal = tracking = None
+    store = camera = radars = gimbal = tracking = gimbal_follow = None
     app = FastAPI(title="RadarSense", lifespan=lifespan)
     origins = cfg["server"].get("origins", [])
     if origins:
@@ -131,9 +135,14 @@ def create_app(cfg):
         service = require_gimbal()
         if "bearing_deg" not in payload:
             raise HTTPException(422, "bearing_deg required")
+        was_following = bool(gimbal_follow is not None and gimbal_follow.status().get("enabled"))
+        if gimbal_follow is not None:
+            gimbal_follow.pause("manual aim")
         try:
             result = service.set_target_bearing(payload["bearing_deg"], payload.get("hold_ms"))
         except GimbalError as exc:
+            if was_following:
+                gimbal_follow.set_enabled(True)
             raise HTTPException(422, str(exc))
         if result.get("port") is None:
             service.clear_target()
@@ -143,9 +152,28 @@ def create_app(cfg):
     @app.post("/api/gimbal/stop")
     def gimbal_stop():
         service = require_gimbal()
+        if gimbal_follow is not None:
+            gimbal_follow.pause("manual stop")
         service.request_stop()
         service.wait_stop(2.0)
         return service.status()
+
+    @app.get("/api/gimbal/follow")
+    def gimbal_follow_status():
+        if gimbal_follow is None:
+            raise HTTPException(503, "gimbal follow bridge unavailable")
+        return gimbal_follow.status()
+
+    @app.post("/api/gimbal/follow")
+    def gimbal_follow_set(payload: dict = Body(...)):
+        if gimbal_follow is None:
+            raise HTTPException(503, "gimbal follow bridge unavailable")
+        if "enabled" not in payload:
+            raise HTTPException(422, "enabled required")
+        try:
+            return gimbal_follow.set_enabled(payload["enabled"])
+        except GimbalFollowError as exc:
+            raise HTTPException(422, str(exc))
 
     @app.get("/api/tracking/status")
     def tracking_status():
@@ -174,7 +202,8 @@ def create_app(cfg):
     @app.get("/api/status")
     def status():
         return dict(**devices(), recording=store.status(), geometry=model,
-                    tracking=tracking.status() if tracking is not None else {"state": "disabled"})
+                    tracking=tracking.status() if tracking is not None else {"state": "disabled"},
+                    gimbal_follow=gimbal_follow.status() if gimbal_follow is not None else {"state": "unavailable"})
 
     @app.get("/api/radar/latest")
     def latest():
@@ -203,6 +232,30 @@ def create_app(cfg):
                         seen[k] = frame["frame_id"]
                 try:
                     if (await asyncio.wait_for(ws.receive(), .015))["type"]=="websocket.disconnect":
+                        break
+                except TimeoutError:
+                    pass
+        except (WebSocketDisconnect, OSError, TimeoutError):
+            return
+
+    @app.websocket("/ws/tracking")
+    async def websocket_tracking(ws: WebSocket):
+        origin = ws.headers.get("origin")
+        if origin and origin not in origins and origin != "http://"+ws.headers.get("host",""):
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        seen = None
+        try:
+            while True:
+                snapshot = (tracking.live_snapshot() if tracking is not None
+                            else {"type": "tracking", "revision": 0, "state": "disabled", "latest": None})
+                revision = snapshot.get("revision")
+                if revision != seen:
+                    await asyncio.wait_for(ws.send_json(snapshot), 2)
+                    seen = revision
+                try:
+                    if (await asyncio.wait_for(ws.receive(), .05))["type"]=="websocket.disconnect":
                         break
                 except TimeoutError:
                     pass

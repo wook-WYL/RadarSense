@@ -6,6 +6,7 @@ import {
   type ID,
   type Geometry,
   type Model,
+  type TrackLive,
 } from "./types";
 import { inRange, signed, describe } from "./playback";
 export function Logo() {
@@ -200,7 +201,8 @@ function Unified({
   choose,
   model,
   trail,
-}: Props & { model: Model; trail: boolean }) {
+  track,
+}: Props & { model: Model; trail: boolean; track?: TrackLive }) {
   const radius = model.range_m * scale;
   const half = model.half_angle_deg;
   const bounds = [[0, 0]];
@@ -315,7 +317,7 @@ function Unified({
             clipPath="url(#areaA)"
             fill="#e5f6ed"
           >
-            <title>几何重叠区域，未进行目标融合</title>
+            <title>两路雷达的名义几何重叠区域；紫色菱形为跟踪器融合位置（当前最多单主目标）</title>
           </path>
           <g
             clipPath="url(#union)"
@@ -485,12 +487,95 @@ function Unified({
               </g>
             );
           })}
+          {track?.latest?.initialized &&
+            track.latest.x_m != null &&
+            track.latest.y_m != null &&
+            Number.isFinite(track.latest.x_m) &&
+            Number.isFinite(track.latest.y_m) &&
+            (() => {
+              const tr = track.latest!;
+              const fx = tr.x_m! * scale,
+                fy = -tr.y_m! * scale;
+              const [tx, ty] = place(fx, fy);
+              const used = new Set(tr.used_radars ?? []);
+              const dual = used.has("A") && used.has("B");
+              const engine = tr.details?.engine ?? tr.algorithm;
+              return (
+                <g
+                  className={"fusion " + tr.status}
+                  data-fused="true"
+                  aria-label="融合位置"
+                >
+                  <title>
+                    {"融合位置（跟踪器估计） · X " +
+                      tr.x_m!.toFixed(3) +
+                      " m · Y " +
+                      tr.y_m!.toFixed(3) +
+                      " m · 速度 " +
+                      (tr.speed_m_s ?? 0).toFixed(3) +
+                      " m/s · 预测 " +
+                      (tr.predicted_x_m != null
+                        ? tr.predicted_x_m.toFixed(3)
+                        : "-") +
+                      ", " +
+                      (tr.predicted_y_m != null
+                        ? tr.predicted_y_m.toFixed(3)
+                        : "-") +
+                      " m · 融合来源 " +
+                      (tr.used_radars?.join("+") || "无新观测") +
+                      " · 量测 " +
+                      (tr.used_measurements ?? 0) +
+                      " · 算法 " +
+                      engine +
+                      (tr.status === "coasting" ? " · 预测滑行" : "")}
+                  </title>
+                  <circle
+                    cx={fx}
+                    cy={fy}
+                    r="15"
+                    fill="white"
+                    fillOpacity=".88"
+                    stroke="#6d4ee8"
+                    strokeWidth="1.5"
+                    strokeDasharray={tr.status === "coasting" ? "4 3" : undefined}
+                  />
+                  <rect
+                    x={fx - 6.5}
+                    y={fy - 6.5}
+                    width="13"
+                    height="13"
+                    transform={"rotate(45 " + fx + " " + fy + ")"}
+                    fill="#6d4ee8"
+                    stroke="white"
+                    strokeWidth="2"
+                  />
+                  <circle cx={fx} cy={fy} r="2" fill="white" />
+                  <line
+                    x1={fx + (tx - fx) * 0.45}
+                    y1={fy + (ty - fy) * 0.45}
+                    x2={tx}
+                    y2={ty}
+                    stroke="#6d4ee8"
+                    opacity=".6"
+                  />
+                  <text className="fusion-label" x={tx} y={ty + 5}>
+                    {dual ? "融合 A+B" : "融合位置"}
+                  </text>
+                </g>
+              );
+            })()}
         </svg>
       </div>
       <div className="spaceKey">
         <span className="A">雷达 A</span>
         <span className="B">雷达 B</span>
-        <span title="仅表示探测扇区交集，不代表目标融合">几何重叠</span>
+        <span className="geometryKey" title="仅表示探测扇区交集，不代表目标融合">几何重叠</span>
+        <span
+          className="fusionKey"
+          title="跟踪器融合估计位置：双雷达同帧参与时标注 A+B；仅单路更新时仍为跟踪估计"
+        >
+          融合位置
+        </span>
         <span>中心距 {+(model.center_distance_m * 1000).toFixed(2)} mm</span>
       </div>
       {outside.length > 0 && <small>{outside.join("、")} 超出显示范围</small>}
@@ -504,6 +589,7 @@ export default function Radar(
     legacy: boolean;
     view: string;
     setView: (v: string) => void;
+    track?: TrackLive;
   },
 ) {
   const { model, legacy, view: visible, setView: set } = props;
