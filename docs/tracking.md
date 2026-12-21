@@ -123,7 +123,7 @@ tracking:
 ### 7.1 前端紫色菱形：融合/跟踪位置
 
 - `TrackingService.status()`/`live_snapshot()` 新增 `revision`（每次算法 update、`set_algorithm`、`reset` 递增）；新增 `WS /ws/tracking`，每 revision 发送 `{type:"tracking",revision,state,algorithm,available_algorithms,lookahead_s,effective_engine,steps,observations,fallback_steps,last_error,last_update_age_s,latest(TrackResult|null)}`。前端 `api.listenTracking` 自动重连；`useLive` 仅实时模式订阅并 `setTracking`，组件卸载/切Replay关闭。
-- `Radar.tsx` 的 `Unified` 在统一图叠加紫色菱形 `data-fused`：坐标=`latest.x_m * scale, -latest.y_m*scale`（跟踪器状态估计，非直接把两个原始点算中点）；仅当 `latest.initialized` 且 x/y 有限才显示；`coasting` 时虚线外圈+半透明；title显示X/Y/速度/0.18s预测/`used_radars`/`used_measurements`/算法/details.engine。`used_radars`同时包含A和B时标签显示“融合 A+B”，单路更新/coasting显示“融合位置”；图例 `spaceKey` 增加紫色菱形“融合位置”。types.ts增TrackResult/TrackLive，CSS增加`--fusion`/`.fusion/.fusion-label/.fusionKey`并允许spaceKey换行。Replay不订阅、不显示；原A/B点和短轨迹保持原样。
+- `Radar.tsx` 的 `Unified` 在统一图叠加紫色菱形 `data-fused`：坐标=`latest.x_m * scale, -latest.y_m*scale`（跟踪器状态估计，非直接把两个原始点算中点）；仅当 `latest.initialized` 且 x/y 有限才显示；`coasting` 时虚线外圈+半透明；title显示X/Y/速度/0.18s预测/`used_radars`/`used_measurements`/算法/details.engine。**第9轮已改可见文案：`当前跟踪目标 [ #id ] · A+B融合|单雷达`（候选同理），tooltip融合信息仍在；详见§8。** types.ts增TrackResult/TrackLive，CSS增加`--fusion`/`.fusion/.fusion-label/.fusionKey`并允许spaceKey换行。Replay不订阅、不显示；原A/B点和短轨迹保持原样。
 - **融合条件**：B/D的位置更新仍只用通过卡方门限且距主观测≤`fusion_radius_m=0.35m` 的观测聚类等权平均（R_eff=R/m），再Joseph更新。所以同一目标在重合区由双雷达同时贡献时，`used_radars=['A','B']`且前端标签“融合 A+B”；只有一路贡献或coasting时标签仍是融合位置（估计器输出），tooltip可见实际来源。**两路投影位置相差超过350mm不会强行平均**——那通常是两个不同目标/反射点或安装几何未标定，应查几何/放置而不是调大融合半径掩盖。
 - 真实2026-12-21采样：硬件A/B均connected并有帧；某段A有1目标时tracker used_radars=['A']，另一段B有1目标时=['B']，A同一帧多槽/多反射时可见['A','A']；部分时刻两路各1目标但投影后相差约1.5m（A约-0.8,1.4m/B约+0.7,1.4m）未通过0.35m同目标聚类，前端只跟当前单主航迹并仍显示原始A/B点。需要现场把同一目标放入真实交集并核对 `/api/geometry`/安装后，`融合 A+B` 才会出现——这是融合目标关联的物理前提，不是简单画点缺失（紫色跟踪点本轮已显示）。
 
@@ -158,7 +158,33 @@ tracking:
 - 修复：单目标每雷达≤1+优先双雷达+3帧快速重捕；桥接 `GimbalFollowConfig` 增 `smoothing_alpha:0.35`（0.05..1，1关低通）、`deadband_deg:.5`（≤死区保持但仍刷新租约）、`reset_jump_deg:30`（raw相对已平滑短差≥该值直接重置避免慢扫）。`_smooth`角度wrap；目标丢失/过期/云台离线/暂停清平滑状态，恢复首帧直接用新raw；状态增 `last_raw_bearing_deg`（实际发 `last_bearing_deg`），参数进`gimbal_follow`配置/status。底层GimbalService限速/TTL/ACK不变。
 - 测试：`tests/test_follow_smoothing.py`覆盖低通、死区、大跳重置、丢失重置、配置校验；`tests/test_target_modes.py`覆盖双目标稳定ID/槽改名/旧primary coasting交接/3帧重捕/模式API；`tests/test_tracking.py`更新每雷达去重/双雷达优先/快速重捕测试。**后续实机补测**：12:57–12:58连续8s共81个更新全部 `used_radars`同时含A+B、`used_measurements=2`；raw方位一阶差分RMS0.528°/max1.692°→平滑输出RMS0.464°/max1.187°，同期travel差分RMS0.495°；该段目标raw约17.8°→13.9°→21.6°含真实运动而非纯噪声，不能宣称抖动完全消除，但说明AB融合/平滑真实生效。仍需在A/B几何一致（历史P4曾差1.55m）且静止/匀速分段下做最终量化，不能把单测当现场清零证明；监控 `last_raw_bearing_deg→last_bearing_deg→travel_deg`。
 
-## 8. 测试
+## 8. 2026-12-21 第9轮更新：点击选定跟踪目标、清除后按最大变化幅度自动选择
+
+### 8.1 目标选择/前后端数据流
+
+- 前端图中原始A/B点或“目标数据”表格行原本只做本地高亮；现在实时模式点击会取该原始目标的 `global_x_m/global_y_m`（有全局坐标才可锁定），调用 `POST /api/tracking/select {"x_m":..,"y_m":..}`（可带 `radar_id/slot`仅作来源记录，不靠slot久锁）。`api.selectTarget`；目标数据标题旁显示“已选跟踪目标/自动选择 · 变化幅度最大”，手动时出现“清除选择”按钮→`POST /api/tracking/clear_selection`。Replay仍只做本地高亮，不调用后端。
+- `TrackingService.select_target(x_m,y_m)` / `clear_target_selection()` 校验后调用当前算法适配层，`revision++`（WS立即广播target_selection状态），不清空滤波状态。状态/WS新增顶层 `target_selection:{mode:"auto"|"manual",anchor_x_m,anchor_y_m,selected_track_id,selected_motion_amplitude_m,motion_window_s,switch_margin_m,grace_frames}`；`latest.details`也带 `target_selection/motion_amplitude_m/selection_mode`。`/api/tracking/status`同。自定义算法没选择能力时返回 `supported:false`/手动select 422，服务不崩。
+- **默认single的内部实现改为 `SingleTargetTracker`**（`backend/tracking/multi.py`）：仍然在内部运行多条候选B/D航迹（用于手动选目标/邻域回退/自动最大变化判断），但只输出primary：`tracks=[]、track_id=None、details.target_mode="single"`，`details.track_count`为内部候选数（默认最多3）。算法输出仍是所选B/D核心的 `algorithm/engine/details`，D的速度回退/计数照旧。`multi`模式直接用 `MultiTargetTracker`，`latest.tracks`全部可见。自定义算法仍走原registry，不包候选引擎。
+- **手动锁定**：`MultiTargetTracker.select_target(x,y)`把anchor设为点击的全局坐标，立即从现有候选中选距anchor最近的航迹为主航迹；下一次update继续用最近关联。anchor之后跟随被选航迹的滤波位置更新。前端紫菱形标签/图例从“融合位置”改为 **“当前跟踪目标 · A+B融合/单雷达”**；tooltip仍显示X/Y、速度、0.18s预测、`used_radars`、`used_measurements`、算法engine、模式、航迹ID、coasting。多目标模式primary标“当前跟踪目标 #id · …”，其余标“候选目标 #id · …”，不再是所有点都叫融合位置。
+- **选定目标消失→邻近目标回退**：`tracking.selection.grace_frames:2`（默认10Hz≈0.2s）。手动选中的航迹短暂coasting≤2帧时保持它；`missed_frames>2`且还有status=tracking的候选时，选距当前anchor最近的**仍在测量**的航迹，primary/anchor一起切换到该邻域目标（不选更远的，也不选旧的coasting自身）。之后仍保持manual模式（anchor已跟随新目标）；只有点击“清除选择”才回auto。若没有在测邻目标则继续等原/唯一航迹，不胡乱跳；原航迹lost被删后同样按最近在测候选取代。同帧位置最近是2D全局距离；LD2450没有身份/人脸置信度，邻近假设只在目标切换距离合理且目标没有混叠时有效，交叉/遮挡/多鬼影时可能跟错，日志已注明。
+- 保留：`reset`清航迹但保留manual anchor；`set_target_mode(single↔multi)`重建候选引擎时把旧manual anchor按当前实际跟随位置迁移（`_restore_selection`）；`set_algorithm`内置B/D同样保留，切自定义会失去选择能力；运行时切换会短暂清track/revision。`clear_target_selection`回auto后`_primary()`立即按当前候选的最近运动幅度重选，不等下一次update。
+
+### 8.2 未手动选择时：优先“变化幅度最大的”目标
+
+- 自动模式在主航迹持续被观测时不保留“先到先得”，而是对内部所有正在tracking的候选计算：
+  1. **近期位置变化幅度 `motion_amplitude_m`**＝在 `tracking.selection.motion_window_s:1.5` 秒的滑窗内，该候选所有“实际更新时”的估计位置 `(x_m,y_m)` 两两之间的最大欧氏距离（m）。目标走动/往返范围越大分数越高；停止更新后旧点随窗口老化，分数会降。
+  2. `motion_amplitude_m`相等或仍为0时，用滤波器的瞬时二维速度 `|v|` 作为早启动/并列打破；再相同才用双雷达支持数、`init_focus_m`近者、较小track_id。实现 `_auto_priority`。
+- 自动primary从这些候选中取第一。为避免两个噪声幅度接近时来回切，加入 `switch_margin_m:0.05`：只有挑战者amplitude≥当前primary+0.05m才换；若两者窗口幅度都<0.05m，则瞬时速度明显高0.1m/s以上的挑战者可先接过早启动。候选只从“最近被实测tracking”的航迹选；旧primary若只coasting，其他在测航迹会接任。没有手动选择时，目标停下、另一个开始运动并拉开窗口位移后，primary/云台也会自动改选变化更大的那条（自动测试中左站右动切到右，随后左开始大幅移动又切回左）。
+- 配置新增 `tracking.selection:{grace_frames:2,motion_window_s:1.5,switch_margin_m:0.05}`（校验范围：grace0..100、window0.1..30、margin0..10）。可在 `config.yaml` 调节，不需要修改算法层；`motion_window_s`越长越稳但换目标更慢，`switch_margin_m`越大越抗抖越难换。选择策略目前内置B/D（single/multi）均适用。
+- 自动模式不是“选瞬时速度最大的一帧”，而是**近期运动范围最大**（带速度早启动/并列打破），更符合“变化幅度最大”；这仍只是几何运动显著性，不是人体识别。目标拥挤/反射鬼影/快速交叉时任何纯雷达启发式都可能选错，现场请结合手动点选锁定，或先做几何/安装标定。
+
+### 8.3 本轮实机验证与限制
+
+- 新代码重启后 `/api/health pid=53188`；现场两个原始目标分别A(约0.11,0.09)m、B(约-0.05,0.18)m时，`target_mode=single, state=running`，`target_selection.mode=auto, selected_track_id=2, selected_motion_amplitude_m≈0.04..0.075m`，`latest.tracks=[]`仅输出主航迹，`details.track_count=2`；原始候选从A/B都可见，但只显示一个“当前跟踪目标”紫点。
+- 运行时 `POST /api/tracking/select`（选A原始目标全局坐标）→`mode=manual,selected_track_id=1,anchor≈A位置`，0.5s后 `latest.x_m≈0.102,y≈0.091,used_radars=['A']`，云台`gimbal_follow.state=active`跟随新目标；`POST /api/tracking/clear_selection`→`mode=auto`，主航迹重新按运动幅度选出并继续跟随。本轮实机同时看到两原始目标全局距离约0.19m，而内部 `track_count=2`（说明历史航迹/分配使它们保持为两条候选）；如此近的目标在新建轨/交叉时仍有被合并风险，不能据一次样本认为近距多目标可靠。
+- 自动测试 `tests/test_target_selection.py` 新增：近期最大运动幅度切换/再切回、single隐藏候选且auto选运动最大、手动选最近/消失后grace2再选最近在测邻居/anchor跟随、clear回auto、multi手动选primary且全轨可见、配置校验、服务select/clear+跨single↔multi保留manual anchor+自定义算法拒绝；全部通过。实际室内连续值守/多人交叉、真实目标消失后邻域切换仍需现场反复验证，不能把单测当人体身份可靠保证。
+
+## 9. 测试
 
 `python -m unittest discover -s tests -v`（Linux 树莓派 venv，无硬件）：
 

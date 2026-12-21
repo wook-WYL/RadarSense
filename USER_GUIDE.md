@@ -4,7 +4,7 @@
 
 **目录**
 
-> **当前分支增量说明（2026-12-20）**：本手册以主分支 P5-A 原文与章节结构为基线，保留全部原有操作说明；各节带“当前分支更新”的注记和文末“当前分支新增功能与操作”为 `feature/raspberry-pi-integration` 的增量。新增内容：`server.host:0.0.0.0` 修复绑定、MATLAB v4.2 推荐名义几何、云台协议/控制与 Linux 自动识别（物理掉线会显示离线）、B/D 可插拔跟踪与 API。详细标定见 [实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)，云台见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)，跟踪见 [docs/tracking.md](./docs/tracking.md)。2026-12-21更新：已接入真实硬件并验证云台自动跟随（需重新刷新前端页面以加载新 dist）；同时发现树莓派欠压/重启告警，必须先改善供电，见文末“2026-12-21增量”。 **同日后续**：默认严格单目标（每雷达每步至多一个观测、优先A+B互证、3帧换位重捕），底栏增加“单目标/多目标”下拉与已接线的“自动联动”开关，云台方位增加低通/死区抑制抖动；硬件问题/限制集中记录在 [硬件在环调试日志](./docs/HARDWARE_DEBUG_LOG.md)。
+> **当前分支增量说明（2026-12-20）**：本手册以主分支 P5-A 原文与章节结构为基线，保留全部原有操作说明；各节带“当前分支更新”的注记和文末“当前分支新增功能与操作”为 `feature/raspberry-pi-integration` 的增量。新增内容：`server.host:0.0.0.0` 修复绑定、MATLAB v4.2 推荐名义几何、云台协议/控制与 Linux 自动识别（物理掉线会显示离线）、B/D 可插拔跟踪与 API。详细标定见 [实物部署与标定](./docs/DEPLOYMENT_AND_CALIBRATION.md)，云台见 [docs/gimbal_serial.md](./docs/gimbal_serial.md)，跟踪见 [docs/tracking.md](./docs/tracking.md)。2026-12-21更新：已接入真实硬件并验证云台自动跟随（需重新刷新前端页面以加载新 dist）；同时发现树莓派欠压/重启告警，必须先改善供电，见文末“2026-12-21增量”。 **同日后续**：默认严格单目标（每雷达每步至多一个观测、优先A+B互证、3帧换位重捕），底栏增加“单目标/多目标”下拉与已接线的“自动联动”开关，云台方位增加低通/死区抑制抖动；硬件问题/限制集中记录在 [硬件在环调试日志](./docs/HARDWARE_DEBUG_LOG.md)。 **第9轮**：可点击图中原始目标/表格行锁定要跟踪的目标，选定目标消失后按邻近仍可见目标回退；点“清除选择”后自动优先跟踪近期变化幅度最大的目标；紫菱形/图例文案改为“当前跟踪目标 · A+B融合/单雷达”，融合tooltip信息保留，详见§6。
 
 1. [系统简介](#系统简介)
 2. [硬件准备](#硬件准备)
@@ -496,7 +496,7 @@ sha256sum "$ARCHIVE"
 
 ### 3. 当前分支运行/测试与文档
 
-- 当前树莓派实测环境 Python 3.13.5（原目标3.11）、Node v20.19.2/npm9.2.0（可 `npm run check`/`build`）；无硬件/回环测试 `~/.venvs/radarsense/bin/python -m unittest discover -s tests -v` 当前 **59 项通过**（几何/云台固定字节/限速/ACK/串口识别/PTY虚拟MCU/**路径消失掉线**/B的MATLAB数值回归/D回退/切换/自定义算法注册/**自动跟随桥接方位、暂停恢复、丢失/过期/云台离线清目标、live snapshot revision、单目标去重/优先双雷达/3帧重捕/slot改名、多目标稳定航迹/模式切换、方位平滑/死区**）。**2026-12-21**：已检测到3个CH340串口（A/B雷达+云台）、H65相机 video0；`/api/status` 两雷达connected约11Hz、相机connected 1280x720约20fps、云台connected ttyUSB0 by-id；这些都是真实在线，不是仍无硬件。
+- 当前树莓派实测环境 Python 3.13.5（原目标3.11）、Node v20.19.2/npm9.2.0（可 `npm run check`/`build`）；无硬件/回环测试 `~/.venvs/radarsense/bin/python -m unittest discover -s tests -v` 当前 **67 项通过**（几何/云台固定字节/限速/ACK/串口识别/PTY虚拟MCU/**路径消失掉线**/B的MATLAB数值回归/D回退/切换/自定义算法注册/**自动跟随桥接方位、暂停恢复、丢失/过期/云台离线清目标、live snapshot revision、单目标去重/优先双雷达/3帧重捕/slot改名、多目标稳定航迹/模式切换、方位平滑/死区**）。**2026-12-21**：已检测到3个CH340串口（A/B雷达+云台）、H65相机 video0；`/api/status` 两雷达connected约11Hz、相机connected 1280x720约20fps、云台connected ttyUSB0 by-id；这些都是真实在线，不是仍无硬件。
 - 新增详细操作/标定要求：[docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md)（雷达/相机/云台机械、接线、安全、静态位置/速度/相机光轴/像素—方位/PWM/行程/TTL/ACK/掉线验收表）；跟踪选型对比 [RADARSENSE_TRACKING_SCHEME_ANALYSIS.md](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md)。仍待完成：完整实物标定/PWM限位/TTL验收、多目标关联/人数去重、自动报警、自动抓拍准确率；**树莓派欠压/重启必须先处理**。自动跟随桥接已实现并实物验证，详见下节。
 
 
@@ -521,6 +521,21 @@ sha256sum "$ARCHIVE"
 **AB融合抖动处理**：旧同雷达重复平均、0/1/2路观测交替导致R_eff/增益跳变、10Hz滤波预测点经20Hz桥接/PWM放大小噪声。已改每雷达≤1观测、优先A+B、3帧重捕；`tracking.gimbal_follow` 新增 `smoothing_alpha:0.35`（方位低通，1=关）、`deadband_deg:0.5`（小变化保持并继续刷新租约）、`reset_jump_deg:30`（重捕/大跳直接重置，不慢扫）。状态 `last_raw_bearing_deg` 对 `last_bearing_deg` 可看平滑效应；目标丢失/过期/离线/暂停清平滑器，恢复首帧直接取新方位。`GimbalService` 10Hz限速/TTL/ACK未改。**12:57–12:58实机补测**：连续8s共81个更新全部 `used_radars`同时含A+B、`used_measurements=2`（single，tracks=[]）；raw方位一阶差分RMS0.528°/max1.692°→桥接平滑输出RMS0.464°/max1.187°，travel差分RMS0.495°；同期target在动（raw约17.8°→13.9°→21.6°），不是纯噪声，只能说明平滑链路真实生效、不能宣称抖动已清零。仍需核对A/B同目标投影一致性（历史曾差约1.55m，P4）并按静止/匀速分段做最终量化验收；仅通过单元测试不代表现场已清零。
 
 **硬件调试记录**：全部写入 [docs/HARDWARE_DEBUG_LOG.md](./docs/HARDWARE_DEBUG_LOG.md)：P0 Pi欠压`get_throttled=0x50000`/多次Undervoltage/重启（需足额电源，舵机独立供电共地）；P1 3×CH340无唯一序列号、ttyUSB编号重启会变、by-id曾指B雷达，以by-path+自动排除为准；P2 下位机STOP/PAN_SET全部ACK status0约10–12ms/0超时，原不联动是Pi缺少跟踪→云台桥接；P3同雷达多槽重复/抖动及改法；P4同目标A/B投影不一致。实机新版本PID33128快照：雷达A/B、相机、云台connected，tracking single/B running，早期一次 `used_radars=['B'],used_measurements=1`，follow active，frames/acks继续增加；运行时切multi得到 `latest.tracks`非空，再切single恢复。**后续12:57–12:58连续8s采样81/81更新为A+B `used_measurements=2`（single），`latest.tracks=[]`；gimbal.frames_sent≈acks_ok持续增加（该时段995→1010）、0超时/0协议错误**，证明了真机A+B融合链路。`59`项单测通过；前端已重建（需刷新）。
+
+
+### 6. 2026-12-21 第9轮：点击选择要跟踪的目标；未选择时优先变化幅度最大
+
+**如何点选**：刷新页面（新 dist `index-BfK4vVRq.js` / `index-DPbrOTgg.css`）。在实时统一图中点击某个原始A/B点，或在右侧“目标数据”表格点击对应行。目标必须有 `global_x_m/global_y_m`（几何已启用）；前端调用 `POST /api/tracking/select {"x_m":全局X米,"y_m":全局Y米}`，锁定距该点最近的当前候选航迹。紫色菱形/图例可见文字改为 **“当前跟踪目标 · A+B融合 / 单雷达”**，若多目标模式primary带 `#id`，其余候选标“候选目标 #id · …”；悬停tooltip仍显示X/Y、速度、0.18s预测、`used_radars`（融合来源）、`used_measurements`、算法engine、模式、航迹、coasting，**融合信息没有删掉，只是标题改成当前跟踪目标**。
+
+**如何取消/自动选择**：目标数据标题旁显示状态：手动时“已选跟踪目标”并出现“清除选择”按钮（`POST /api/tracking/clear_selection`）；自动时显示“自动选择 · 变化幅度最大”。再次自动后主航迹按最近运动范围重选，不需要重启。底栏原来的“目标 单目标/多目标”与“自动联动”开关仍在；选择跟踪目标不会暂停自动联动，云台跟随primary。手动 `aim/stop`仍会暂停自动联动，可用底栏开关/接口恢复。
+
+**手动目标的规则**：点击只是按全局坐标选最近已有航迹（默认single内部最多 `max_tracks:3` 条候选；只显示一条当前紫点，`latest.tracks=[]`，`details.track_count`是内部候选数），不是人脸身份。选定目标若短暂漏检≤`selection.grace_frames:2`帧（10Hz约0.2s）先保持原目标coasting；之后若原目标仍无更新且有其他正在tracking的候选，就选距当前anchor**最近的在测目标**，primary/anchor一起跟过去（实测测试选右侧1.0m目标，消失2帧后回退到0.45m中间目标，而非-1.0m左目标；仍为manual模式）。若原目标持续有鬼影观测/其他候选更远或交叉遮挡，仍可能跟错；此时点目标重新选或“清除选择”，并先查安装/反射。原目标完全消失约0.3s后trigger邻域回退；没有任何在测候选则继续等/旧航迹到lost。
+
+**未手动选择时如何选“变化幅度最大”**：`tracking.selection.motion_window_s:1.5` 秒内对每条正在tracking的候选计算“实际更新时的滤波估计位置两两最大欧氏距离”＝`motion_amplitude_m`；优先最大者。若幅度并列或仍为0，用滤波器瞬时二维速度`|v|`早启动/打破并列；`switch_margin_m:0.05m`为滞回，挑战者幅度比当前高≥5cm才换，避免噪声频繁切换（若两者幅度都<5cm，速度高>0.1m/s可早启动）。目标走/来回范围越大分数越高；停下后旧位置点1.5s窗口会老化，分数下降；另一目标开始更大运动后会切过去。例：测试中左站右动先切右目标，左开始大幅移动后又切回左。它是运动显著性启发，不是人体识别；拥挤/多径/快速交叉可能选错，现场用点选手动锁定更可控。
+
+**API/状态查看**：`GET /api/tracking/status` / `/api/status` / WS `/ws/tracking` 新增 `target_selection:{mode:"auto"|"manual",anchor_x_m,anchor_y_m,selected_track_id,selected_motion_amplitude_m,motion_window_s,switch_margin_m,grace_frames}`；`latest.details`有`target_selection/selection_mode/motion_amplitude_m/track_count`。`revision`改变时WS会推。`POST /api/tracking/select`（无tracking503，缺x/y或自定义不支持422），`POST /api/tracking/clear_selection`；`reset`保留manual anchor；`POST /api/tracking/mode`切换single/multi保留manual anchor并重建候选；自定义算法没有点选能力（422）。配置：`tracking.selection: {grace_frames:2, motion_window_s:1.5, switch_margin_m:0.05}`、`max_tracks:3`在`config.yaml`。详细算法见 [docs/tracking.md](./docs/tracking.md) §8。
+
+**实机与测试（2026-12-21第9轮）**：新代码 PID53188；自动选择时两个原始A/B目标、`details.track_count=2`但single只输出1主航迹，`target_selection.mode=auto,selected_motion_amplitude_m≈0.04–0.075m`；点A原始目标后`mode=manual,selected_track_id=1`，0.5s后latest约`(0.102,0.091)m,used_radars=['A']`，`gimbal_follow.state=active`；清选择后回auto并继续跟随。新增`tests/test_target_selection.py`8项（自动最大幅度/再切回、manual最近目标/grace2后回退最近在测邻居/anchor跟随、clear回auto、multi primary选择/全部轨仍返回、配置校验、服务API/跨模式保留、自定义算法拒绝）；总 **67项通过**，`npm run check/build`通过。浏览器需刷新；仍待现场多目标交叉/持续鬼影/供电与A/B几何标定验证，详见[硬件在环调试日志](./docs/HARDWARE_DEBUG_LOG.md)。
 
 
 [返回项目首页](./README.md) · [查看接口与实现](./DEVELOPMENT.md)

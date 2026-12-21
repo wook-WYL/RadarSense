@@ -128,7 +128,7 @@ curl -fsS -X POST "$BASE/api/gimbal/stop"
 
 ## 6. 无硬件验证与边界
 
-- `python -m unittest discover -s tests -v`：当前 **59 项通过**（含几何、云台、串口、掉线、B/D 跟踪、自动跟随桥接、live snapshot、单目标去重/双雷达优先/3帧重捕、多目标/模式切换、方位平滑）。覆盖 CRC/固定字节向量、坏 CRC/长度/reserved 拒绝、分片+垃圾 ACK 解析、舵机限幅/限速/PWM、VirtualServo、Linux 检测排序/排除/多候选歧义/hint、几何 MATLAB 基线、回环服务完整 aim→PAN_SET→ACK→限速→STOP→重新使能。
+- `python -m unittest discover -s tests -v`：当前 **67 项通过**（含几何、云台、串口、掉线、B/D 跟踪、自动跟随桥接、live snapshot、单目标去重/双雷达优先/3帧重捕、多目标/模式切换、方位平滑）。覆盖 CRC/固定字节向量、坏 CRC/长度/reserved 拒绝、分片+垃圾 ACK 解析、舵机限幅/限速/PWM、VirtualServo、Linux 检测排序/排除/多候选歧义/hint、几何 MATLAB 基线、回环服务完整 aim→PAN_SET→ACK→限速→STOP→重新使能。
 - `tests/test_gimbal_pty.py`：真实 pyserial 打开 Linux PTY，另一端以 `VirtualServo` 回 ACK；验证了真实的 8N1 串口读写路径、seq/角度回显、STOP。DTR/RTS 在 PTY 上可能不生效，只记录警告。`GimbalHotUnplugTests` 模拟 by-id/设备路径消失：空闲且不发任何指令时约一个控制周期内必须 `connected`→`disconnected`、`port=null`、`last_disconnect_reason` 记录 `gone`，并有完整回归断言。
 - 现场复现记录：修复前后端 PID fd21 指向 `/dev/ttyUSB2 (deleted)`、`/dev/ttyUSB*` 与 `/dev/serial/by-id` 已不存在，但 `/api/gimbal/status` 仍 `state=connected,error=null,frames_sent=0`；修复后重启在无设备状态为 `disconnected`，并用上述 PTY 路径消失测试覆盖同一 stale-fd 场景。
 - 临时配置 `gimbal.loopback: true` 启动真实 FastAPI 服务（端口 8103）：`POST /api/gimbal/aim {"bearing_deg":90,"hold_ms":1500}` 后 0.55 s 内发送 6 帧、6 个 ACK、0 超时、0 协议错，行程由 135° 平滑到 225°，seq 连续；`POST /api/gimbal/stop` 收到 STOP ACK（acked_type=2，ok=true），非法 bearing/missing 字段返回 422。
