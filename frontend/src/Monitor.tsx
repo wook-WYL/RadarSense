@@ -392,6 +392,27 @@ export default function Monitor({
       lock(false);
     }
   }
+  const algorithm = s?.tracking?.algorithm ?? live.tracking?.algorithm;
+  async function switchAlgorithm() {
+    if (replay || busy || !s || (algorithm !== "B" && algorithm !== "D"))
+      return;
+    const next = algorithm === "B" ? "D" : "B";
+    lock(true);
+    notify("");
+    try {
+      await api.setTrackingAlgorithm(next);
+      notify(
+        next === "D"
+          ? "已切换到算法 D（径向速度辅助）；运行时切换，重启后恢复配置值"
+          : "已切换到算法 B（位置 CV-Kalman）；运行时切换，重启后恢复配置值",
+      );
+    } catch (e) {
+      notify("算法切换失败：" + (e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
   async function post(shoot: boolean) {
     if (replay || busy) return;
     lock(true);
@@ -574,6 +595,30 @@ export default function Monitor({
               <option value="single">单目标</option>
               <option value="multi">多目标</option>
             </select>
+          </label>
+          <label
+            className="mode"
+            title="B：位置 CV-Kalman；D：径向速度辅助 CV-EKF。点击切换，运行时生效，服务重启后恢复 config.yaml 的 tracking.algorithm"
+          >
+            算法
+            <button
+              type="button"
+              aria-label="切换跟踪算法"
+              disabled={
+                !s ||
+                busy ||
+                !s.tracking ||
+                s.tracking.state === "disabled" ||
+                (algorithm !== "B" && algorithm !== "D")
+              }
+              onClick={() => switchAlgorithm()}
+            >
+              {algorithm === "D"
+                ? "D（径向速度）"
+                : algorithm === "B"
+                  ? "B（位置）"
+                  : "未知"}
+            </button>
           </label>
           <button disabled={!connected || busy} onClick={() => post(true)}>
             <Camera />

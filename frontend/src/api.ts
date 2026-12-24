@@ -57,6 +57,10 @@ export const setFollow = (enabled: boolean) =>
   request<Record<string, unknown>>("gimbal/follow", undefined, "POST", { enabled });
 export const setTrackingMode = (mode: "single" | "multi") =>
   request<Record<string, unknown>>("tracking/mode", undefined, "POST", { mode });
+export const setTrackingAlgorithm = (algorithm: "B" | "D") =>
+  request<Record<string, unknown>>("tracking/algorithm", undefined, "POST", {
+    algorithm,
+  });
 export const selectTarget = (x_m: number, y_m: number) =>
   request<Record<string, unknown>>("tracking/select", undefined, "POST", { x_m, y_m });
 export const clearTargetSelection = () =>

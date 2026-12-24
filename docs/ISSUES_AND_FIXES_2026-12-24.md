@@ -172,3 +172,24 @@
   往返 2 分钟零确认航迹；人 3 m 云台自动跟随航迹不跳近场；
   人 5 m→1 m 航迹连续不被抢。供电欠压（第 8 项）未解决前，
   验收与标定数据可信度受限。
+
+## 2026-12-24 增补：前端跟踪算法切换按键
+
+- 需求：前端加一个按键，可在跟踪算法 B（位置 CV-Kalman）与
+  D（径向速度辅助 CV-EKF）之间切换，无需改配置或发 curl。
+- 实现位置：`frontend/src/Monitor.tsx` 底部控制栏「目标」模式
+  选择旁新增「算法」按键，显示当前算法（B（位置）/
+  D（径向速度）），数据来自 `/api/status` 的
+  `tracking.algorithm`（2 秒轮询刷新，WebSocket 快照兜底）；
+  点击调用新增的 `frontend/src/api.ts` 中
+  `setTrackingAlgorithm()`，即既有后端
+  `POST /api/tracking/algorithm`（body `{"algorithm":"B"|"D"}`）。
+  切换期间按键随全局 busy 状态禁用防重复点击；失败时在界面
+  通知条显示「算法切换失败：…」，成功时提示已切换到的算法。
+  后端 status 本已返回 `algorithm` 字段，未改后端。
+- 注意：这是运行时切换，服务重启后恢复 `config.yaml` 中
+  `tracking.algorithm` 的配置值；想长期用 D 仍需改配置。
+  D 依赖 `tracking.radial_speed.enabled: true`，关闭时退化为 B。
+- 验证：改动文件做 TypeScript 语法级检查；未在本次环境运行
+  完整前端构建，树莓派更新后需 `cd frontend && npm run build`
+  并刷新页面确认按键显示与切换效果。
