@@ -157,3 +157,37 @@ export type Model = {
   half_angle_deg: number;
 };
 export type Geometry = Model | { enabled: false };
+export type CalibrationPoint = {
+  point_id: string;
+  x_m: number;
+  y_m: number;
+  start_ns?: string;
+  end_ns?: string;
+  state?: "pending" | "collecting" | "done" | "skipped";
+};
+export type CalibrationReport = {
+  session_id?: string;
+  points?: number;
+  residual_rms_m?: number | null;
+  holdout_points?: number;
+  holdout_error_median_m?: number | null;
+  holdout_ab_median_m?: number | null;
+  holdout_ab_p90_m?: number | null;
+  radars: Record<
+    ID,
+    {
+      params: Record<string, number>;
+      sigma_range_m: number;
+      sigma_angle_deg: number;
+      points_used: number;
+      residual_rms_m: number;
+      residual_max_m: number;
+    }
+  >;
+  acceptance?: {
+    accepted: boolean;
+    median_limit_m: number;
+    p90_limit_m: number;
+    note: string;
+  };
+};

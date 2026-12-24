@@ -223,6 +223,32 @@ version/date，残差与留出指标一并更新。
   User/WorkingDirectory/venv 后 cp 到 /etc/systemd/system/ 并
   systemctl enable --now radarsense；模板不自动安装。
 
+### 9.6 引导与自动标定向导界面（2026-12-24 新增）
+
+前端顶部导航「标定向导」（/calibration）把 9.1–9.3 串成五步向导，
+与离线工具共用同一套拟合逻辑（后端加载 tools/calibrate_geometry.py）：
+
+1. 前置检查：供电无欠压（vcgencmd get_throttled 为 0x0，手动勾选确认）、
+   A=左/B=右、direction（现场实测 -1）、云台静止且自动跟随关闭
+   （可一键关闭）、机械位置固定；全部勾选才能继续。
+2. 真值点规划：默认 14 点推荐点阵（y=1/2/3/4 m），俯视图显示点位与
+   雷达位置，可增删改坐标；贴点后用卷尺实测修正。
+3. 逐点采集：向导内开始/停止录制；逐点高亮，站定点「开始该点」，
+   默认 30 s 到时自动完成（可调、可提前完成、可跳过/重采）。点位起止
+   时间戳由后端时钟记录，与 frames.jsonl 同一时钟。
+4. 计算拟合：服务端拟合五参数并做留出验证，验收线为留出点 A/B
+   投影差中位数 <15 cm、P90 <25 cm。
+5. 结果与应用：展示参数与验收结论；「写入配置」把结果写入
+   config.yaml 的 geometry.calibration 段并 enabled: true，写入前自动
+   备份带时间戳的 config.yaml 副本，其他配置与注释不变；未达验收线
+   写入需二次确认。写入后必须重启服务生效，再按 9.3 做 S 形行走验收。
+
+向导状态存浏览器 localStorage，点位窗口同时存录制会话目录的
+calibration_points.json，刷新页面不丢已采数据。相关接口：
+GET /api/calibration/now、POST/GET /api/calibration/points、
+POST /api/calibration/run、POST /api/calibration/apply，均在 /api/ 下，
+受可选 RADARSENSE_TOKEN 鉴权覆盖。离线工具流程（9.2/9.3）继续可用。
+
 ## 10. 云台近距离干扰抑制：机械配套、四层防御与验收（2026-12-24，分支 `fix/gimbal-near-interference-tracking`）
 
 ### 10.1 机械背景与软件配套

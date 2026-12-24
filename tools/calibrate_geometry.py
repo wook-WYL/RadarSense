@@ -219,6 +219,7 @@ def calibrate(frames_path, points_path, min_samples=20):
         report["holdout_points"] = len(holdout_pred)
         report["holdout_error_median_m"] = float(np.median(errors)) if errors else None
         report["holdout_ab_median_m"] = float(np.median(ab_diffs)) if ab_diffs else None
+        report["holdout_ab_p90_m"] = float(np.percentile(ab_diffs, 90)) if ab_diffs else None
     report["residual_rms_m"] = float(np.sqrt(np.mean(
         [r["residual_rms_m"] ** 2 for r in report["radars"].values()])))
     return fitted, report

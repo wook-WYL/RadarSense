@@ -963,3 +963,140 @@ aside a {
     padding-left: 0;
   }
 }
+
+/* Guided calibration wizard */
+.calibration {
+  overflow-y: auto;
+  padding: 0.8rem 1rem 2rem;
+  max-width: 72rem;
+  margin: 0 auto;
+  width: 100%;
+}
+.cal-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  list-style: none;
+  padding: 0;
+  margin: 0 0 0.8rem;
+}
+.cal-steps button {
+  height: 2.3em;
+  min-width: 7.5em;
+}
+.cal-steps button[aria-pressed="true"] {
+  font-weight: 700;
+  border-color: currentColor;
+}
+.cal-message {
+  margin-bottom: 0.8rem;
+}
+.calibration section {
+  border: 1px solid var(--line, #ccc);
+  border-radius: 0.5rem;
+  padding: 0.9rem 1rem;
+}
+.calibration h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+}
+.cal-check {
+  display: block;
+  margin: 0.55rem 0;
+  line-height: 1.45;
+}
+.cal-check input {
+  margin-right: 0.5rem;
+}
+.cal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.8rem;
+}
+.cal-actions button {
+  height: 2.3em;
+  min-width: 7em;
+}
+.cal-plan {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: flex-start;
+}
+.cal-map {
+  width: min(22rem, 100%);
+  height: auto;
+  transform: scaleY(-1);
+  border: 1px solid var(--line, #ccc);
+  border-radius: 0.5rem;
+}
+.cal-map text {
+  transform: scaleY(-1);
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.cal-axis {
+  stroke: #999;
+  stroke-width: 0.015;
+}
+.cal-radar {
+  fill: #3c4541;
+}
+.cal-label {
+  font-size: 0.16;
+  fill: #3c4541;
+}
+.cal-point {
+  fill: #b58900;
+}
+.cal-point.done {
+  fill: #2e7d32;
+}
+.cal-point.skipped {
+  fill: #999;
+}
+.cal-point.collecting {
+  fill: #c62828;
+}
+.cal-current {
+  fill: none;
+  stroke: #c62828;
+  stroke-width: 0.02;
+}
+.cal-table {
+  border-collapse: collapse;
+}
+.cal-table th,
+.cal-table td {
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+}
+.cal-table input {
+  width: 5.5em;
+}
+.cal-collect {
+  padding-left: 1.4rem;
+}
+.cal-collect li {
+  margin: 0.35rem 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.cal-collect li[aria-current="true"] {
+  font-weight: 650;
+}
+.cal-collect button {
+  height: 2.1em;
+  min-width: 6em;
+}
+@media (max-width: 900px) {
+  .calibration {
+    padding: 0.6rem;
+  }
+  .cal-steps button {
+    min-width: 6em;
+  }
+}

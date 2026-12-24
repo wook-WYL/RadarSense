@@ -226,3 +226,32 @@
   实际比例效果以树莓派页面为准。
   树莓派更新只需拉取后 `cd frontend && npm run build`
   并刷新页面，本次只改前端，不用重启后端服务。
+
+## 增补：引导与自动标定向导界面（2026-12-24）
+
+- 需求：基于现有标定脚本与流程（tools/calibrate_geometry.py + 录制接口 +
+  手册 §9），新做一个引导与自动标定界面，避免手工记时间戳、拼 CSV、
+  粘贴 YAML 出错。
+- 实现：前端新增「标定向导」页（/calibration，frontend/src/Calibration.tsx，
+  App.tsx 导航/路由，style.css 向导样式，保持布局优化后的比例规范）：
+  五步向导（前置检查含一键关跟随与 direction 显示、真值点规划含 SVG
+  俯视图与增删改、逐点采集含倒计时自动完成/跳过/重采、计算拟合、
+  结果与应用）。后端新增 backend/calibration.py 与接口
+  GET /api/calibration/now（后端时钟时间戳）、POST/GET
+  /api/calibration/points（点位窗口存会话目录 calibration_points.json，
+  刷新可恢复）、POST /api/calibration/run（服务端复用离线工具拟合，
+  120 s 超时，返回五参数/残差/留出 A/B 中位数与 P90/验收判定）、
+  POST /api/calibration/apply（文本级替换 geometry.calibration 段，
+  保留其他配置与注释，写入前带时间戳备份，未达验收线需 force 二次
+  确认，写入后校验几何配置可解析）。工具 calibrate() 报告新增
+  holdout_ab_p90_m。接口均在 /api/ 下，受可选 token 鉴权覆盖；
+  session_id/点位/参数均做校验，防路径穿越。
+- 前置检查采用「全部勾选才能继续」的硬门槛（含供电欠压手动确认，
+  前端无法直接执行 vcgencmd）。
+- 验证：后端 py_compile 通过；合成数据（已知五参数 + 噪声、14 点）
+  在临时目录跑通 run/apply 逻辑，参数恢复误差 tx/ty 约 1 mm、yaw 约
+  0.02°，留出 A/B 中位数约 0.4 cm，验收判定、配置写入、备份、
+  enabled 生效均正确；前端完整 npm run build（含 tsc）通过。
+  未实机验证：真实雷达采集、向导全流程、写入后重启效果待树莓派实测。
+- 树莓派更新：git pull 后 cd frontend && npm run build，并重启后端服务
+  （新增后端接口与 /calibration 路由）。

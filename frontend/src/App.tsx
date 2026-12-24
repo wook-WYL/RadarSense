@@ -5,6 +5,7 @@ import * as api from "./api";
 import { time, day } from "./playback";
 import type { Selection, Session, Experiment } from "./types";
 const Analytics = lazy(() => import("./Analytics"));
+const Calibration = lazy(() => import("./Calibration"));
 export function Selector({ list, sid, select }: Selection) {
   return (
     <select
@@ -27,11 +28,12 @@ export function Selector({ list, sid, select }: Selection) {
 function route() {
   return {
     analytics: location.pathname === "/analytics",
+    calibration: location.pathname === "/calibration",
     replay: new URLSearchParams(location.search).has("replay"),
   };
 }
 export default function App() {
-  const [{ analytics, replay }, setRoute] = useState(route);
+  const [{ analytics, calibration, replay }, setRoute] = useState(route);
   const [sid, setSid] = useState(sessionStorage.sid || "");
   const [list, setList] = useState<Session[]>([]);
   const [data, setData] = useState<Experiment>();
@@ -42,7 +44,7 @@ export default function App() {
     [loop, repeat] = useState(false);
   const position = useRef(ms);
   position.current = ms;
-  const need = analytics || replay;
+  const need = (analytics || replay) && !calibration;
   const exp = data?.meta.session_id === sid ? data : undefined;
   function select(id: string) {
     if (id !== sid) {
@@ -54,12 +56,12 @@ export default function App() {
       setData(undefined);
     }
   }
-  function nav(a: boolean, r: boolean) {
-    if (a === analytics && r === replay) return;
+  function nav(a: boolean, r: boolean, c = false) {
+    if (a === analytics && r === replay && c === calibration) return;
     history.pushState(
       {},
       "",
-      (a ? "/analytics" : "/") + (r ? "?replay=1" : ""),
+      (c ? "/calibration" : a ? "/analytics" : "/") + (r && !c ? "?replay=1" : ""),
     );
     play(false);
     setRoute(route());
@@ -140,11 +142,11 @@ export default function App() {
           RadarSense
         </div>
         <nav>
-          {["实时监测", "实验分析"].map((label, i) => (
+          {["实时监测", "实验分析", "标定向导"].map((label, i) => (
             <button
               key={label}
-              aria-pressed={analytics === !!i}
-              onClick={() => nav(!!i, replay)}
+              aria-pressed={i === 2 ? calibration : !calibration && analytics === !!i}
+              onClick={() => nav(i === 1, replay, i === 2)}
             >
               {label}
             </button>
@@ -167,7 +169,11 @@ export default function App() {
           {message || "超长实验仅载入前 30,000 帧，完整记录请导出 CSV"}
         </aside>
       )}
-      {analytics ? (
+      {calibration ? (
+        <Suspense fallback={<div className="empty">加载标定向导…</div>}>
+          <Calibration />
+        </Suspense>
+      ) : analytics ? (
         <Suspense fallback={<div className="empty">加载分析图表…</div>}>
           <Analytics
             key={sid}

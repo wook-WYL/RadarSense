@@ -17,8 +17,9 @@ async function request<T>(
   signal?: AbortSignal,
   method = "GET",
   payload?: unknown,
+  timeoutMs = 15000,
 ) {
-  const timeout = AbortSignal.timeout(15000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const r = await fetch("/api/" + path, {
     method,
     cache: "no-store",
@@ -187,3 +188,35 @@ export function listenTracking(
     ws.close();
   };
 }
+import type { CalibrationPoint, CalibrationReport } from "./types";
+export const calibrationNow = () =>
+  request<{ timestamp_ns: bigint }>("calibration/now");
+export const saveCalibrationPoints = (
+  session_id: string,
+  points: CalibrationPoint[],
+) =>
+  request<{ points: CalibrationPoint[] }>(
+    "calibration/points",
+    undefined,
+    "POST",
+    { session_id, points },
+  );
+export const loadCalibrationPoints = (session_id: string) =>
+  request<{ points: CalibrationPoint[] }>("calibration/points/" + session_id);
+export const runCalibration = (
+  session_id: string,
+  points: CalibrationPoint[],
+  min_samples = 20,
+) =>
+  request<CalibrationReport>("calibration/run", undefined, "POST", {
+    session_id,
+    points,
+    min_samples,
+  }, 130000);
+export const applyCalibration = (report: CalibrationReport, force = false) =>
+  request<{ backup: string; version: string; restart_required: boolean }>(
+    "calibration/apply",
+    undefined,
+    "POST",
+    { report, force },
+  );

@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .auth import configured_token, token_authorized
+from . import calibration as calibration_api
 from .camera import Camera
 from .geometry import geometry
 from .gimbal import GimbalError
@@ -26,7 +27,8 @@ from .storage import Store, rows, export
 from .tracking import TrackingService, TrackerAlgorithmError
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = yaml.safe_load(Path(os.getenv("RADARSENSE_CONFIG", ROOT/"config.yaml")).read_text())
+CONFIG_PATH = Path(os.getenv("RADARSENSE_CONFIG", ROOT/"config.yaml"))
+CONFIG = yaml.safe_load(CONFIG_PATH.read_text())
 Page = Annotated[int, Query(ge=1)]
 Size = Annotated[int, Query(ge=1, le=1000)]
 
@@ -400,12 +402,60 @@ def create_app(cfg):
         path = existing(store.sessions,id,"/frames.jsonl")
         return StreamingResponse(export(path),media_type="text/csv",
                                  headers={"Content-Disposition":f"attachment; filename={id}.csv"})
+    # ---- Guided calibration wizard (see backend/calibration.py) ----
+    # All under /api/, so the optional RADARSENSE_TOKEN middleware applies.
+    @app.get("/api/calibration/now")
+    def calibration_now():
+        # Server wall-clock ns, same clock as frames.jsonl timestamp_ns.
+        return {"timestamp_ns": time.time_ns()}
+
+    @app.post("/api/calibration/points")
+    def calibration_save_points(payload: dict = Body(...)):
+        try:
+            return calibration_api.save_points(
+                store.sessions, payload.get("session_id"), payload.get("points"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.get("/api/calibration/points/{session_id}")
+    def calibration_load_points(session_id: str):
+        try:
+            return calibration_api.load_points(store.sessions, session_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.post("/api/calibration/run")
+    async def calibration_run(payload: dict = Body(...)):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(
+                calibration_api.run_calibration, store.sessions,
+                payload.get("session_id"), payload.get("points"),
+                payload.get("min_samples", 20)), timeout=120)
+        except TimeoutError:
+            raise HTTPException(504, "标定计算超时（120 秒）")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.post("/api/calibration/apply")
+    def calibration_apply(payload: dict = Body(...)):
+        report = payload.get("report") or {}
+        acceptance = report.get("acceptance") or {}
+        if not acceptance.get("accepted") and payload.get("force") is not True:
+            raise HTTPException(
+                409, "标定未达验收线，确认风险后以 force=true 再次提交")
+        try:
+            return calibration_api.apply_calibration(
+                CONFIG_PATH, report, payload.get("version"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
     dist = ROOT/"frontend"/"dist"
     if (dist/"index.html").is_file():
         app.mount("/assets", StaticFiles(directory=dist/"assets"), name="assets")
 
         @app.get("/", include_in_schema=False)
         @app.get("/analytics", include_in_schema=False)
+        @app.get("/calibration", include_in_schema=False)
         def frontend():
             return FileResponse(dist/"index.html", headers={"Cache-Control": "no-cache"})
 
