@@ -25,6 +25,7 @@ from typing import Callable, Mapping, Sequence
 import numpy as np
 
 from .base import TrackerAlgorithm, TrackerAlgorithmError
+from .defense import AssociationConfig, InitiationConfig
 from .kalman import CVKalmanConfig
 from .models import Observation, TrackResult
 
@@ -40,9 +41,19 @@ class _Slot:
     age_s: float = 0.0
 
 
+@dataclass
+class _Tentative:
+    """Unconfirmed candidate: consecutive qualified hits, no track id yet."""
+    x_m: float
+    y_m: float
+    hits: int = 0
+    dual_seen: bool = False
+    last_cluster: list[Observation] = field(default_factory=list)
+
+
 class MultiTargetTracker:
     def __init__(self, config: Mapping | None, factory: Callable[[], TrackerAlgorithm],
-                 algorithm_name: str):
+                 algorithm_name: str, association_metric: str = "mahalanobis"):
         raw = config or {}
 
         def number(mapping, key, default, low, high):
@@ -66,11 +77,17 @@ class MultiTargetTracker:
         self._factory = factory
         self._algorithm_name = algorithm_name
         self.algorithm_id = f"{algorithm_name}-MULTI"
+        if association_metric not in ("mahalanobis", "euclidean"):
+            raise TrackerAlgorithmError("association_metric must be mahalanobis or euclidean")
         self.max_tracks = max_tracks
+        self._association_metric = association_metric
+        self.association = AssociationConfig.from_mapping(raw.get("association"))
+        self.initiation = InitiationConfig.from_mapping(raw.get("initiation"))
         self.selection_grace_frames = grace
         self.motion_window_s = number(sel, "motion_window_s", 1.5, 0.1, 30.0)
         self.motion_switch_margin_m = number(sel, "switch_margin_m", 0.05, 0.0, 10.0)
         self._tracks: list[_Slot] = []
+        self._tentatives: list[_Tentative] = []
         self._next_id = 1
         self._primary_id: int | None = None
         self._manual_anchor: tuple[float, float] | None = None
@@ -79,6 +96,7 @@ class MultiTargetTracker:
 
     def reset(self) -> None:
         self._tracks = []
+        self._tentatives = []
         self._next_id = 1
         self._primary_id = None
         self._selection_dirty = True
@@ -231,13 +249,104 @@ class MultiTargetTracker:
                 if j in used or o.radar_id == seed.radar_id:
                     continue
                 dist = math.hypot(o.x_m - seed.x_m, o.y_m - seed.y_m)
-                if dist <= best_dist:
+                if dist < best_dist:  # strict <350mm for same-frame dual corroboration
                     best_dist, best_j = dist, j
             if best_j is not None:
                 used.add(best_j)
                 cluster.append(obs[best_j])
             pairs.append(cluster)
         return pairs
+
+    def _update_initiation(self, unmatched: list[Observation], dt_s: float) -> None:
+        """Layer 4: M-of-N (5, or 3 with A+B) confirmation before a track id.
+
+        Only qualified observations count: sector-edge low-confidence points and
+        anything during gimbal motion/cooldown have allow_initiation=False from
+        TrackingService's layer-1/2 filter.  A tentative must be matched on the
+        next update within initiation.max_step_m; any gap resets the streak.
+        Same-frame A+B pair inside fusion_radius_m sets dual_seen and shortens
+        the required consecutive hits to confirm_frames_dual.
+        """
+        eligible = [o for o in unmatched if o.allow_initiation and not o.low_confidence]
+        candidates: list[tuple[float, float, list[Observation]]] = []
+        for cluster in self._pairs(eligible):
+            cx = sum(o.x_m for o in cluster) / len(cluster)
+            cy = sum(o.y_m for o in cluster) / len(cluster)
+            # A duplicate slot near an already confirmed track is not a new
+            # candidate and must not accumulate initiation hits.
+            if any(math.hypot(cx - self._position(t.core)[0], cy - self._position(t.core)[1])
+                   <= self.cfg.fusion_radius_m for t in self._tracks):
+                continue
+            candidates.append((cx, cy, cluster))
+        fx, fy = self.cfg.init_focus_m
+        candidates.sort(key=lambda item: (-len(item[2]),
+                                          math.hypot(item[0] - fx, item[1] - fy)))
+        # Greedy nearest continuity matching between old tentatives and current
+        # candidate clusters.  Unmatched old tentatives are dropped: the hit
+        # count is for *consecutive* qualified frames.
+        pairs = []
+        for ci, (cx, cy, _) in enumerate(candidates):
+            for ti, tentative in enumerate(self._tentatives):
+                step = math.hypot(cx - tentative.x_m, cy - tentative.y_m)
+                if step < self.initiation.max_step_m:
+                    pairs.append((step, ti, ci))
+        pairs.sort()
+        matched_tentative: dict[int, int] = {}
+        used_cluster: set[int] = set()
+        for _, ti, ci in pairs:
+            if ti in matched_tentative or ci in used_cluster:
+                continue
+            matched_tentative[ti] = ci
+            used_cluster.add(ci)
+        next_tentatives: list[_Tentative] = []
+        to_confirm: list[tuple[_Tentative, list[Observation]]] = []
+        for ti, tentative in enumerate(self._tentatives):
+            if ti not in matched_tentative:
+                continue
+            cx, cy, cluster = candidates[matched_tentative[ti]]
+            tentative.x_m, tentative.y_m = cx, cy
+            tentative.hits += 1
+            tentative.dual_seen = tentative.dual_seen or len(cluster) == 2
+            tentative.last_cluster = list(cluster)
+            required = (self.initiation.confirm_frames_dual if tentative.dual_seen
+                        else self.initiation.confirm_frames)
+            if tentative.hits >= required:
+                to_confirm.append((tentative, cluster))
+            else:
+                next_tentatives.append(tentative)
+        for ci, (cx, cy, cluster) in enumerate(candidates):
+            if ci in used_cluster:
+                continue
+            tentative = _Tentative(cx, cy, 1, len(cluster) == 2, list(cluster))
+            required = (self.initiation.confirm_frames_dual if tentative.dual_seen
+                        else self.initiation.confirm_frames)
+            if tentative.hits >= required:
+                to_confirm.append((tentative, cluster))
+            elif len(next_tentatives) < self.initiation.max_tentative:
+                next_tentatives.append(tentative)
+        for tentative, cluster in to_confirm:
+            # Re-check after earlier candidates in this same frame were born:
+            # a same-radar duplicate slot within the fusion radius must not
+            # become a second track when confirmation is very short.
+            if any(math.hypot(tentative.x_m - self._position(t.core)[0],
+                              tentative.y_m - self._position(t.core)[1])
+                   <= self.cfg.fusion_radius_m for t in self._tracks):
+                continue
+            if len(self._tracks) >= self.max_tracks:
+                if len(next_tentatives) < self.initiation.max_tentative:
+                    next_tentatives.append(tentative)
+                continue
+            core = self._factory()
+            result = core.update(cluster, dt_s)
+            if not result.initialized:
+                continue
+            px = float(result.x_m) if result.x_m is not None else tentative.x_m
+            py = float(result.y_m) if result.y_m is not None else tentative.y_m
+            slot = _Slot(self._next_id, core, result, result.used_measurements, 1,
+                         history=[(0.0, px, py)], age_s=0.0)
+            self._tracks.append(slot)
+            self._next_id += 1
+        self._tentatives = next_tentatives
 
     def update(self, observations: Sequence[Observation], dt_s: float) -> TrackResult:
         if isinstance(dt_s, bool) or not isinstance(dt_s, (int, float)) or not math.isfinite(dt_s) or dt_s <= 0:
@@ -260,6 +369,14 @@ class MultiTargetTracker:
             for track in self._tracks:
                 core = track.core
                 x_pred, P_pred = predicted[track.track_id]
+                # Layer 3 (anti track-stealing): reject before core.update, so a
+                # close gimbal echo can never pull a far track toward it.  First
+                # a hard position-innovation cap max(max_innovation_m,
+                # v_max*dt + 3*sigma); sigma is the larger predicted position
+                # standard deviation.  Then the covariance chi-square gate 9.21.
+                position_sigma = math.sqrt(max(float(P_pred[0, 0]), float(P_pred[1, 1]), 0.0))
+                innovation_limit = max(self.association.max_innovation_m,
+                                       self.association.v_max_m_s * dt_s + 3.0 * position_sigma)
                 S = core._H @ P_pred @ core._H.T + core._R()
                 try:
                     S_inv = np.linalg.inv(S)
@@ -268,12 +385,32 @@ class MultiTargetTracker:
                 for index in indices:
                     ob = obs[index]
                     innovation = np.array([ob.x_m - x_pred[0], ob.y_m - x_pred[1]])
+                    distance = float(math.hypot(ob.x_m - float(x_pred[0]), ob.y_m - float(x_pred[1])))
+                    if not math.isfinite(distance) or distance > innovation_limit:
+                        continue
+                    # Radial-speed consistency: only reject when position has
+                    # already moved > 0.2 m and observed/predicted radial speed
+                    # disagree by > 1.5 m/s; a stationary target with one noisy
+                    # Doppler bit should not be killed on tiny innovations.
+                    if (ob.radial_speed_m_s is not None and distance > 0.2):
+                        range_m = math.hypot(ob.x_m - ob.origin_x_m, ob.y_m - ob.origin_y_m)
+                        if range_m > 1e-9:
+                            e_x = (ob.x_m - ob.origin_x_m) / range_m
+                            e_y = (ob.y_m - ob.origin_y_m) / range_m
+                            predicted_radial = float(x_pred[2]) * e_x + float(x_pred[3]) * e_y
+                            if abs(float(ob.radial_speed_m_s) - predicted_radial) > self.association.radial_speed_diff_max_m_s:
+                                continue
                     d2 = float(innovation @ S_inv @ innovation)
-                    if math.isfinite(d2) and d2 <= self.cfg.gate_chi2:
-                        edges.append((d2, track.track_id, index))
-            edges.sort(key=lambda e: (e[0], e[1], e[2]))
+                    if not math.isfinite(d2) or d2 > self.association.mahalanobis_gate:
+                        continue
+                    # Single mode explicitly chooses by nearest predicted
+                    # Euclidean position (never nearest radar range / strongest
+                    # signal).  Multi keeps Mahalanobis cost for association.
+                    cost = distance if self._association_metric == "euclidean" else d2
+                    edges.append((cost, d2, track.track_id, index))
+            edges.sort(key=lambda e: (e[0], e[1], e[2], e[3]))
             used_tracks: set[int] = set()
-            for _, track_id, index in edges:
+            for _, _, track_id, index in edges:
                 if track_id in used_tracks or index not in unmatched_indices:
                     continue
                 assigned[track_id].append(obs[index])
@@ -293,42 +430,19 @@ class MultiTargetTracker:
             cutoff = track.age_s - self.motion_window_s
             if track.history and track.history[0][0] < cutoff:
                 track.history = [p for p in track.history if p[0] >= cutoff]
-        self._tracks = [t for t in self._tracks if t.core.initialized]
+        # Layer 3 coast limit: a track is removed after more than
+        # association.max_coast_frames consecutive missed updates.  Any qualified
+        # observation on the next update is associated normally and resumes it
+        # immediately (missed_frames reset in the core update above).
+        self._tracks = [t for t in self._tracks
+                        if t.core.initialized and
+                        (t.last_result is None or
+                         t.last_result.missed_frames <= self.association.max_coast_frames)]
         ids = {t.track_id for t in self._tracks}
         if self._primary_id not in ids:
             self._primary_id = None
-        # Birth new tracks only for observations not already explained by an
-        # active track and only when capacity remains.  Prefer a cross-radar
-        # pair over a lone detection, then prefer the configured focus.
         unmatched = [obs[i] for i in sorted(unmatched_indices)]
-        if unmatched and len(self._tracks) < self.max_tracks:
-            fx, fy = self.cfg.init_focus_m
-            candidates = self._pairs(unmatched)
-            candidates.sort(key=lambda pair: (
-                -len(pair),
-                math.hypot(sum(o.x_m for o in pair) / len(pair) - fx,
-                           sum(o.y_m for o in pair) / len(pair) - fy),
-            ))
-            for cluster in candidates:
-                if len(self._tracks) >= self.max_tracks:
-                    break
-                cx = sum(o.x_m for o in cluster) / len(cluster)
-                cy = sum(o.y_m for o in cluster) / len(cluster)
-                # Do not create duplicate tracks for the same radar ghost that
-                # is already within the fusion radius of an existing target.
-                if any(math.hypot(cx - self._position(t.core)[0], cy - self._position(t.core)[1])
-                       <= self.cfg.fusion_radius_m for t in self._tracks):
-                    continue
-                core = self._factory()
-                result = core.update(cluster, dt_s)
-                if not result.initialized:
-                    continue
-                px = float(result.x_m) if result.x_m is not None else cx
-                py = float(result.y_m) if result.y_m is not None else cy
-                slot = _Slot(self._next_id, core, result, result.used_measurements, 1,
-                             history=[(0.0, px, py)], age_s=0.0)
-                self._tracks.append(slot)
-                self._next_id += 1
+        self._update_initiation(unmatched, dt_s)
         primary = self._primary()
         selection = self.selection_status()
         if primary is None:
@@ -337,7 +451,8 @@ class MultiTargetTracker:
                 updated=bool(obs), details={"engine": "multi", "target_mode": "multi",
                                              "track_count": 0, "tracks": [],
                                              "target_selection": selection,
-                                             "motion_amplitude_m": 0.0},
+                                             "motion_amplitude_m": 0.0,
+                                             "tentative_count": len(self._tentatives)},
                 tracks=[],
             )
         # Each nested track is a plain snapshot (tracks=[]) so serialising the
@@ -347,7 +462,8 @@ class MultiTargetTracker:
         details = dict(primary_snapshot.details or {})
         details.update({"engine": details.get("engine", "B"), "target_mode": "multi",
                         "track_count": len(snapshots), "target_selection": selection,
-                        "motion_amplitude_m": self._motion_amplitude(primary)})
+                        "motion_amplitude_m": self._motion_amplitude(primary),
+                        "tentative_count": len(self._tentatives)})
         return replace(primary_snapshot, algorithm=self._algorithm_name,
                        tracks=snapshots, details=details)
 
@@ -362,7 +478,10 @@ class SingleTargetTracker:
 
     def __init__(self, config: Mapping | None, factory: Callable[[], TrackerAlgorithm],
                  algorithm_name: str):
-        self._inner = MultiTargetTracker(config, factory, algorithm_name)
+        self._inner = MultiTargetTracker(config, factory, algorithm_name, association_metric="euclidean")
+        self.cfg = self._inner.cfg
+        self.association = self._inner.association
+        self.initiation = self._inner.initiation
         self._algorithm_name = algorithm_name
         self.algorithm_id = f"{algorithm_name}-SINGLE"
 
