@@ -36,6 +36,11 @@ NOMINAL = {
     "B": (0.201087, 0.025058, -31.25, 1.0, 0.0),
 }
 PARAM_NAMES = ("tx_m", "ty_m", "yaw_deg", "range_scale", "range_bias_m")
+# Physical bounds must match backend.geometry._calibration so the wizard never
+# returns a result that cannot be validated/written.  LM steps are projected
+# into these bounds instead of allowing unphysical negative range scale etc.
+PARAM_LOWER = np.array([-2.0, -2.0, -180.0, 0.5, -1.0])
+PARAM_UPPER = np.array([2.0, 2.0, 180.0, 1.5, 1.0])
 
 
 def predict(params, local_xy):
@@ -80,7 +85,7 @@ def fit_radar(local_xy, truth_xy, init, iterations=100):
             delta = np.linalg.solve(jw.T @ jw + lam * np.eye(len(params)), -(jw.T @ rw))
         except np.linalg.LinAlgError:
             break
-        candidate = params + delta
+        candidate = np.clip(params + delta, PARAM_LOWER, PARAM_UPPER)
         cand_residual = (predict(candidate, local_xy) - truth_xy).ravel()
         cand_cost = float(np.sum(w * cand_residual ** 2))
         if cand_cost < cost:
@@ -98,13 +103,34 @@ def fit_radar(local_xy, truth_xy, init, iterations=100):
     return params, predict(params, local_xy) - truth_xy
 
 
-def robust_median(points):
-    """Median, then median of points within 0.5 m of it (ghost rejection)."""
+def robust_median(points, cluster_radius_m=0.35):
+    """Densest-cluster median in local coordinates (multi-target/ghost robust).
+
+    Taking the component-wise median of *all* detections can land between a
+    stationary operator and a second person/ghost.  Instead pick the sample
+    with the most neighbours within cluster_radius_m, then take the component
+    median of that inlier cluster.  Returns (center_xy, inlier_count).
+    """
     arr = np.asarray(points, dtype=float)
-    centre = np.median(arr, axis=0)
-    keep = np.hypot(arr[:, 0] - centre[0], arr[:, 1] - centre[1]) <= 0.5
-    if keep.sum() >= 3:
-        centre = np.median(arr[keep], axis=0)
+    if arr.ndim != 2 or len(arr) == 0:
+        raise ValueError("no samples for robust_median")
+    finite = np.isfinite(arr).all(axis=1)
+    arr = arr[finite]
+    if len(arr) == 0:
+        raise ValueError("no finite samples for robust_median")
+    # Limit candidate centers to ~256 evenly-spaced samples; enough for 30 s
+    # at 10 Hz without quadratic blow-up if a generous window is recorded.
+    stride = max(1, len(arr) // 256)
+    seeds = arr[::stride]
+    # Chunk candidate counting to bound peak memory for long point windows.
+    counts = np.empty(len(seeds), dtype=int)
+    for start in range(0, len(seeds), 64):
+        block = seeds[start:start + 64]
+        diff = arr[None, :, :] - block[:, None, :]
+        counts[start:start + len(block)] = (np.hypot(diff[..., 0], diff[..., 1]) <= cluster_radius_m).sum(axis=1)
+    seed = seeds[int(np.argmax(counts))]
+    keep = np.hypot(arr[:, 0] - seed[0], arr[:, 1] - seed[1]) <= cluster_radius_m
+    centre = np.median(arr[keep], axis=0)
     return centre, int(keep.sum())
 
 
@@ -126,6 +152,10 @@ def load_points(path):
             })
     if len(points) < 4:
         raise ValueError("need at least 4 ground-truth points")
+    intervals = sorted((p["start_ns"], p["end_ns"], p["point_id"]) for p in points)
+    for (_, previous_end, previous_id), (start, _, point_id) in zip(intervals, intervals[1:]):
+        if start < previous_end:
+            raise ValueError(f"point windows overlap: {previous_id} and {point_id}")
     return points
 
 
@@ -146,7 +176,9 @@ def collect_observations(frames_path, points, min_samples):
                 if point["start_ns"] <= stamp <= point["end_ns"]:
                     for target in frame.get("targets") or []:
                         x, y = target.get("x_m"), target.get("y_m")
-                        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                        if (isinstance(x, (int, float)) and isinstance(y, (int, float))
+                                and not isinstance(x, bool) and not isinstance(y, bool)
+                                and math.isfinite(x) and math.isfinite(y)):
                             buckets[point["point_id"]][radar].append((float(x), float(y)))
                     break
     result = {"A": {}, "B": {}}
@@ -155,7 +187,10 @@ def collect_observations(frames_path, points, min_samples):
             samples = buckets[point["point_id"]][radar]
             if len(samples) >= min_samples:
                 centre, kept = robust_median(samples)
-                result[radar][point["point_id"]] = (centre, kept)
+                # Require enough inliers in the dominant cluster, not merely
+                # enough raw detections (a crowd of ghosts must not pass).
+                if kept >= min_samples:
+                    result[radar][point["point_id"]] = (centre, kept, len(samples))
     return result
 
 
@@ -174,6 +209,47 @@ def sigma_estimates(params, local_xy, residuals):
     return max(sigma_r, 0.005), min(max(sigma_angle, 0.1), 10.0)
 
 
+def parameter_condition(params, local_xy):
+    """Column-normalised Jacobian condition (collinearity / observability)."""
+    params = np.asarray(params, dtype=float)
+    local_xy = np.asarray(local_xy, dtype=float)
+    steps = np.array([1e-4, 1e-4, 1e-3, 1e-5, 1e-4])
+    base = predict(params, local_xy).ravel()
+    columns = []
+    for j, step in enumerate(steps):
+        bumped = params.copy()
+        bumped[j] += step
+        columns.append((predict(bumped, local_xy).ravel() - base) / step)
+    jac = np.column_stack(columns)
+    norms = np.linalg.norm(jac, axis=0)
+    if np.any(norms < 1e-15):
+        return None
+    singular = np.linalg.svd(jac / norms[None, :], compute_uv=False)
+    if singular[-1] <= 1e-12:
+        return None
+    return float(singular[0] / singular[-1])
+
+
+def parameter_warnings(radar, params, condition, residual_rms):
+    warnings = []
+    nominal = np.array(NOMINAL[radar], dtype=float)
+    yaw_delta = ((params[2] - nominal[2] + 180.0) % 360.0) - 180.0
+    translation = float(np.hypot(params[0] - nominal[0], params[1] - nominal[1]))
+    if abs(yaw_delta) > 20.0:
+        warnings.append(f"radar {radar}: yaw differs from nominal by {yaw_delta:+.2f} deg; verify mounting/coordinate handedness")
+    if translation > 0.50:
+        warnings.append(f"radar {radar}: origin shifted {translation:.3f} m from nominal; verify truth origin/front-center")
+    if not 0.85 <= params[3] <= 1.15:
+        warnings.append(f"radar {radar}: range_scale {params[3]:.4f} outside 0.85..1.15; possible scale/position trade-off")
+    if abs(params[4]) > 0.30:
+        warnings.append(f"radar {radar}: range_bias {params[4]:+.3f} m is large; verify point distance/range units")
+    if condition is None or condition > 1e5:
+        warnings.append(f"radar {radar}: geometry is poorly conditioned (condition={condition}); points may be nearly collinear or lack range/angle diversity")
+    if residual_rms > 0.15:
+        warnings.append(f"radar {radar}: in-sample residual RMS {residual_rms:.3f} m is high")
+    return warnings
+
+
 def calibrate(frames_path, points_path, min_samples=20):
     points = load_points(points_path)
     observations = collect_observations(frames_path, points, min_samples)
@@ -189,6 +265,7 @@ def calibrate(frames_path, points_path, min_samples=20):
             raise ValueError(
                 f"radar {radar}: only {len(usable)} points with >= {min_samples} samples")
         local = np.array([observations[radar][pid][0] for pid in usable])
+        inlier_counts = [observations[radar][pid][1] for pid in usable]
         target = np.array([truth[pid] for pid in usable])
         train = [i for i, pid in enumerate(usable) if pid not in holdout_ids]
         if holdout_ids and len(train) >= 4:
@@ -201,13 +278,21 @@ def calibrate(frames_path, points_path, min_samples=20):
         fitted[radar] = params
         sigma_r, sigma_a = sigma_estimates(params, local, residuals)
         norms = np.hypot(residuals[:, 0], residuals[:, 1])
+        rms = float(np.sqrt(np.mean(norms ** 2)))
+        condition = parameter_condition(params, local)
+        warnings = parameter_warnings(radar, params, condition, rms)
+        report.setdefault("warnings", []).extend(warnings)
         report["radars"][radar] = {
             "params": dict(zip(PARAM_NAMES, (float(v) for v in params))),
             "sigma_range_m": sigma_r,
             "sigma_angle_deg": sigma_a,
             "points_used": len(usable),
-            "residual_rms_m": float(np.sqrt(np.mean(norms ** 2))),
+            "samples_min": int(min(inlier_counts)),
+            "samples_median": float(np.median(inlier_counts)),
+            "residual_rms_m": rms,
             "residual_max_m": float(np.max(norms)),
+            "condition_number": condition,
+            "warnings": warnings,
         }
     if holdout_pred:
         errors, ab_diffs = [], []
@@ -217,7 +302,9 @@ def calibrate(frames_path, points_path, min_samples=20):
             if "A" in preds and "B" in preds:
                 ab_diffs.append(float(np.hypot(*(preds["A"] - preds["B"]))))
         report["holdout_points"] = len(holdout_pred)
+        report["holdout_ab_points"] = len(ab_diffs)
         report["holdout_error_median_m"] = float(np.median(errors)) if errors else None
+        report["holdout_error_p90_m"] = float(np.percentile(errors, 90)) if errors else None
         report["holdout_ab_median_m"] = float(np.median(ab_diffs)) if ab_diffs else None
         report["holdout_ab_p90_m"] = float(np.percentile(ab_diffs, 90)) if ab_diffs else None
     report["residual_rms_m"] = float(np.sqrt(np.mean(
@@ -247,9 +334,21 @@ def render_yaml(report, version, date):
             f"        sigma_angle_deg: {info['sigma_angle_deg']:.3f}",
         ]
     lines.append(f"    residual_rms_m: {report['residual_rms_m']:.4f}")
-    holdout = report.get("holdout_ab_median_m")
-    lines.append(f"    holdout_ab_median_m: {holdout:.4f}" if holdout is not None
-                 else "    holdout_ab_median_m: null")
+    for key in ("holdout_error_median_m", "holdout_error_p90_m",
+                "holdout_ab_median_m", "holdout_ab_p90_m", "holdout_points",
+                "holdout_ab_points"):
+        if key not in report:
+            continue
+        value = report.get(key)
+        if value is None:
+            lines.append(f"    {key}: null")
+        elif key in ("holdout_points", "holdout_ab_points"):
+            lines.append(f"    {key}: {int(value)}")
+        else:
+            lines.append(f"    {key}: {float(value):.4f}")
+    for warning in report.get("warnings") or []:
+        # JSON string is valid YAML double-quoted scalar.
+        lines.append(f"    # WARNING: {json.dumps(warning, ensure_ascii=False)}")
     return "\n".join(lines) + "\n"
 
 
@@ -284,9 +383,12 @@ def main(argv=None):
               f"residual RMS {info['residual_rms_m']:.3f} m, "
               f"max {info['residual_max_m']:.3f} m, params {info['params']}")
     if "holdout_points" in report:
-        print(f"holdout: {report['holdout_points']} points, "
-              f"error median {report['holdout_error_median_m']:.3f} m, "
-              f"A/B difference median {report['holdout_ab_median_m']}")
+        print(f"holdout: {report['holdout_points']} points ({report.get('holdout_ab_points', 0)} A/B pairs), "
+              f"absolute error median {report['holdout_error_median_m']:.3f} m / "
+              f"P90 {report['holdout_error_p90_m']:.3f} m, "
+              f"A/B difference median {report['holdout_ab_median_m']} / P90 {report['holdout_ab_p90_m']}")
+    for warning in report.get("warnings") or []:
+        print(f"WARNING: {warning}", file=sys.stderr)
     print("\n# Paste under geometry: in config.yaml (replacing the old block)")
     yaml_text = render_yaml(report, args.version, args.date or "unspecified")
     print(yaml_text)

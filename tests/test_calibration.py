@@ -212,6 +212,16 @@ class CalibrateToolTests(unittest.TestCase):
             self.assertAlmostEqual(got[4], expected[4], delta=0.02)
         self.assertLess(report["residual_rms_m"], 0.01)
         self.assertLess(report["holdout_ab_median_m"], 0.02)
+        # Review/UI additions: absolute holdout P90, enough A/B pairs and
+        # parameter-conditioning diagnostics are always reported.
+        self.assertIn("holdout_error_p90_m", report)
+        self.assertLess(report["holdout_error_p90_m"], 0.02)
+        self.assertGreaterEqual(report["holdout_ab_points"], 2)
+        for radar in ("A", "B"):
+            info = report["radars"][radar]
+            self.assertIn("condition_number", info)
+            self.assertIn("samples_min", info)
+            self.assertIsInstance(info["warnings"], list)
 
 
 if __name__ == "__main__":
