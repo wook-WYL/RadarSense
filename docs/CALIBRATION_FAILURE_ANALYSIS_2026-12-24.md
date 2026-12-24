@@ -83,7 +83,7 @@ B窗口之间也有这些位置的检测（例如P1结束后约5s仍见(0.8,1.2)
 
 ## 5. 建议的下一步（按优先级）
 
-1. **先撤销本次启用**：本次分析后已将 `config.yaml` 恢复到此前的备份 `config.yaml.bak-20261224-203526`（calibration.enabled=false, version=null；其余仅保留现场已有的 direction:-1），避免服务重启后使用垃圾标定。备份文件保留可审计。
+1. **先撤销本次启用**：本次分析后已将 `config.yaml` 恢复到此前的备份 `config.yaml.bak-20261224-203526`（calibration.enabled=false, version=null；其余仅保留现场已有的 direction:-1）。检查发现当时运行中的服务 PID 4464 是 20:35:52 用错误标定启动的（`/api/geometry` enabled=true/version=wizard-20261224-203526）；已优雅停止并用恢复后的配置重启为 **PID 16752**，`/api/geometry` 复核 `calibration.enabled=false, version=null`、A yaw 31.25°、前端原点(-0.201087,0.025058)，两雷达/相机/云台 connected。备份文件保留可审计。
 2. **检查机械/坐标基准**：
    - 核对A/B物理左右、雷达正面朝向、实际yaw/中心位置是否仍是MATLAB名义±31.25°/425mm；B数据强烈偏离名义，先量角/量中心距。
    - 核对真值坐标系：原点是否为两雷达前端面中点？+Y是否正前方？+X右？卷尺/激光实测值是否填错轴/符号/单位？用手持一个强反射靶在已知点单点验证A/B局部位置与投影方向。
