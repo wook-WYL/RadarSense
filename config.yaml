@@ -69,7 +69,7 @@ tracking:
   max_tracks: 3
   rate_hz: 10.0
   poll_hz: 50.0
-  max_frame_age_s: 0.5
+  max_frame_age_s: 0.25  # drop stale frames; A/B phase skew already adds ~90 ms
   lookahead_s: 0.18
   # CV parameters in SI (m, m/s); defaults are MATLAB v4.2 values converted from mm.
   process_accel_std_m_s2: 0.3
@@ -145,3 +145,36 @@ geometry:
   offset_a_y_m: 0.00625
   offset_b_x_m: 0.0
   offset_b_y_m: 0.00625
+
+  # Per-radar extrinsic calibration fitted from ground-truth points with
+  # tools/calibrate_geometry.py (see docs/DEPLOYMENT_AND_CALIBRATION.md).
+  # Keep enabled: false until a real calibration run has been validated;
+  # while disabled, projection uses the nominal geometry above unchanged.
+  # tx_m/ty_m are the calibrated detection-origin position, yaw_deg absorbs
+  # angle zero-bias, range_scale/range_bias_m correct measured range, and
+  # sigma_* describe measurement noise for covariance-weighted fusion.
+  # Any mechanical move of a radar invalidates these values: recalibrate
+  # and bump version/date, and record residual/holdout metrics.
+  calibration:
+    enabled: false
+    version: null
+    date: null
+    radars:
+      A:
+        tx_m: -0.201087
+        ty_m: 0.025058
+        yaw_deg: 31.25
+        range_scale: 1.0
+        range_bias_m: 0.0
+        sigma_range_m: 0.03
+        sigma_angle_deg: 1.2
+      B:
+        tx_m: 0.201087
+        ty_m: 0.025058
+        yaw_deg: -31.25
+        range_scale: 1.0
+        range_bias_m: 0.0
+        sigma_range_m: 0.03
+        sigma_angle_deg: 1.2
+    residual_rms_m: null
+    holdout_ab_median_m: null

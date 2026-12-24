@@ -169,27 +169,23 @@ class CVKalmanTracker:
 
         x_pred, P_pred = self._predict_state(dt_s)
         if obs:
-            S = self._H @ P_pred @ self._H.T + self._R()
-            try:
-                S_inv = np.linalg.inv(S)
-            except np.linalg.LinAlgError:
-                S_inv = None
             accepted = []
-            if S_inv is not None:
-                for k, o in enumerate(obs):
-                    innovation = np.array([o.x_m - x_pred[0], o.y_m - x_pred[1]])
-                    d2 = float(innovation @ S_inv @ innovation)
-                    accepted.append((k, d2))
+            base = self._H @ P_pred @ self._H.T
+            for k, o in enumerate(obs):
+                try:
+                    S_inv = np.linalg.inv(base + self._R_obs(o))
+                except np.linalg.LinAlgError:
+                    continue
+                innovation = np.array([o.x_m - x_pred[0], o.y_m - x_pred[1]])
+                d2 = float(innovation @ S_inv @ innovation)
+                accepted.append((k, d2))
             accepted = [(k, d2) for k, d2 in accepted if d2 <= self.cfg.gate_chi2 and math.isfinite(d2)]
             if accepted:
                 best_k, best_d2 = min(accepted, key=lambda item: item[1])
                 candidates = [obs[k] for k, _ in accepted]
                 cluster = self._cluster_around_seed(obs[best_k], candidates)
-                z_fused = np.array([sum(o.x_m for o in cluster) / len(cluster),
-                                    sum(o.y_m for o in cluster) / len(cluster)])
+                z_fused, R_eff = self._fuse(cluster)
                 m = len(cluster)
-                R_pos = self._R()
-                R_eff = R_pos / m
                 S_eff = self._H @ P_pred @ self._H.T + R_eff
                 K = P_pred @ self._H.T @ np.linalg.inv(S_eff)
                 x_new = x_pred.reshape(4, 1) + K @ (z_fused.reshape(2, 1) - self._H @ x_pred.reshape(4, 1))
@@ -201,7 +197,9 @@ class CVKalmanTracker:
                 self.updates += 1
                 self.status = "tracking"
                 details = self._assist(cluster, "update")
-                details.update({"mahalanobis_d2": best_d2})
+                details.update({"mahalanobis_d2": best_d2,
+                                "cluster_spread_m": self._cluster_spread(cluster),
+                                "fusion_pair_d2": self._pair_d2(cluster)})
                 return self._result(updated=True, used_measurements=m,
                                     used_radars=tuple(o.radar_id for o in cluster), details=details)
         # No observation, or every observation failed the position gate.
@@ -245,6 +243,64 @@ class CVKalmanTracker:
     def _R(self) -> np.ndarray:
         return np.eye(2) * (self.cfg.measurement_std_m ** 2)
 
+    def _R_obs(self, observation: Observation) -> np.ndarray:
+        if getattr(observation, "has_covariance", False):
+            return np.array([[observation.cov_xx, observation.cov_xy],
+                             [observation.cov_xy, observation.cov_yy]], dtype=float)
+        return self._R()
+
+    def _fuse(self, cluster: list[Observation]) -> tuple[np.ndarray, np.ndarray]:
+        """Information-weighted fusion; equal weights without covariance."""
+        try:
+            info = np.zeros((2, 2))
+            weighted = np.zeros(2)
+            for o in cluster:
+                inv = np.linalg.inv(self._R_obs(o))
+                info += inv
+                weighted += inv @ np.array([o.x_m, o.y_m])
+            R_eff = np.linalg.inv(info)
+            return R_eff @ weighted, (R_eff + R_eff.T) / 2.0
+        except np.linalg.LinAlgError:
+            m = len(cluster)
+            z = np.array([sum(o.x_m for o in cluster) / m,
+                          sum(o.y_m for o in cluster) / m])
+            return z, self._R() / m
+
+    def _pair_d2(self, cluster: list[Observation]) -> float | None:
+        if len(cluster) != 2:
+            return None
+        a, b = cluster
+        delta = np.array([a.x_m - b.x_m, a.y_m - b.y_m])
+        try:
+            return float(delta @ np.linalg.inv(self._R_obs(a) + self._R_obs(b)) @ delta)
+        except np.linalg.LinAlgError:
+            return None
+
+    @staticmethod
+    def _cluster_spread(cluster: list[Observation]) -> float:
+        spread = 0.0
+        for i, a in enumerate(cluster):
+            for b in cluster[i + 1:]:
+                spread = max(spread, math.hypot(a.x_m - b.x_m, a.y_m - b.y_m))
+        return spread
+
+    def _pair_compatible(self, seed: Observation, other: Observation) -> bool:
+        """Fusion-radius clamp plus Mahalanobis gate for far observations.
+
+        Inside fusion_radius_m always compatible (legacy behaviour).  Beyond
+        it, a pair is still compatible when the projection difference is
+        within the combined covariance (d2 <= 9.21, 99% for 2 DOF) and the
+        absolute distance stays within twice the fusion radius, so a large
+        covariance cannot merge clearly separate targets.
+        """
+        dist = math.hypot(other.x_m - seed.x_m, other.y_m - seed.y_m)
+        if dist <= self.cfg.fusion_radius_m:
+            return True
+        if dist > 2.0 * self.cfg.fusion_radius_m:
+            return False
+        d2 = self._pair_d2([seed, other])
+        return d2 is not None and d2 <= 9.21
+
     def _predict_state(self, dt_s: float) -> tuple[np.ndarray, np.ndarray]:
         dt = dt_s
         dt2, dt3, dt4 = dt * dt, dt * dt * dt, dt * dt * dt * dt
@@ -275,7 +331,7 @@ class CVKalmanTracker:
             if o is seed or o.radar_id in seen:
                 continue
             dist = math.hypot(o.x_m - seed.x_m, o.y_m - seed.y_m)
-            if dist <= self.cfg.fusion_radius_m:
+            if self._pair_compatible(seed, o):
                 others.append((dist, o))
         for _, o in sorted(others, key=lambda item: item[0]):
             if o.radar_id in seen:
@@ -297,17 +353,15 @@ class CVKalmanTracker:
         best_cluster = None
         for i, seed in enumerate(obs):
             cluster = self._cluster_around_seed(seed, obs)
-            cx = sum(o.x_m for o in cluster) / len(cluster)
-            cy = sum(o.y_m for o in cluster) / len(cluster)
+            fused, _ = self._fuse(cluster)
+            cx, cy = float(fused[0]), float(fused[1])
             key = (-len(cluster), math.hypot(cx - fx, cy - fy), i)
             if best_key is None or key < best_key:
                 best_key, best_index, best_cluster = key, i, cluster
         return best_index, best_cluster or [obs[nearest]]
 
     def _initialize(self, cluster: list[Observation]) -> None:
-        m = len(cluster)
-        z = np.array([sum(o.x_m for o in cluster) / m, sum(o.y_m for o in cluster) / m])
-        R_eff = self._R() / m
+        z, R_eff = self._fuse(cluster)
         self.x = np.array([z[0], z[1], 0.0, 0.0], dtype=float)
         self.P = np.zeros((4, 4), dtype=float)
         self.P[:2, :2] = R_eff

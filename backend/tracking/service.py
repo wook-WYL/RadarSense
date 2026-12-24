@@ -266,7 +266,9 @@ class TrackingService(threading.Thread):
             if now >= next_step:
                 with self._lock:
                     if self._algorithm is not None:
-                        observations = list(self._pending)
+                        observations = sorted(
+                            self._pending,
+                            key=lambda o: o.timestamp_ns if o.timestamp_ns is not None else 0)
                         self._pending.clear()
                         dt = max(now - last_step, 1e-4)
                         try:
@@ -288,6 +290,35 @@ class TrackingService(threading.Thread):
             wait = min(poll, max(0.0, next_step - time.monotonic()))
             if wait > 0:
                 self.stop_event.wait(wait)
+
+    def _covariance(self, pose, target, x, y, ox, oy):
+        """Global-frame position covariance for one observation.
+
+        With calibration enabled, radial sigma comes from the radar's
+        sigma_range_m and tangential sigma grows with range
+        (r * sigma_angle).  Without calibration this is the configured
+        isotropic measurement_std_m, matching legacy behaviour.
+        """
+        cal = pose.get("calibration") if isinstance(pose, dict) else None
+        if cal:
+            sigma_r = float(cal["sigma_range_m"])
+            sigma_phi = math.radians(float(cal["sigma_angle_deg"]))
+            r = target.get("distance_m")
+            if not _finite_number(r) or r <= 0:
+                r = math.hypot(x - ox, y - oy)
+            sigma_t = max(float(r) * sigma_phi, 1e-4)
+        else:
+            std = self.raw_cfg.get("measurement_std_m", 0.055)
+            sigma_r = sigma_t = float(std) if _finite_number(std) and std > 0 else 0.055
+        bearing = math.atan2(x - ox, y - oy)
+        # Radial unit (sin, cos); tangential unit is its derivative wrt bearing.
+        er = (math.sin(bearing), math.cos(bearing))
+        et = (math.cos(bearing), -math.sin(bearing))
+        var_r, var_t = sigma_r ** 2, sigma_t ** 2
+        cov_xx = var_r * er[0] ** 2 + var_t * et[0] ** 2
+        cov_yy = var_r * er[1] ** 2 + var_t * et[1] ** 2
+        cov_xy = var_r * er[0] * er[1] + var_t * et[0] * et[1]
+        return cov_xx, cov_xy, cov_yy
 
     def _collect(self) -> None:
         with self._lock:
@@ -327,11 +358,13 @@ class TrackingService(threading.Thread):
                         speed = target.get("speed_m_s")
                         if not _finite_number(speed):
                             speed = None
+                        cov = self._covariance(pose, target, float(x), float(y), ox, oy)
                         self._pending.append(Observation(
                             radar_id=radar_id, x_m=float(x), y_m=float(y),
                             origin_x_m=ox, origin_y_m=oy,
                             radial_speed_m_s=(float(speed) if speed is not None else None),
                             slot=target.get("slot"), timestamp_ns=stamp,
+                            cov_xx=cov[0], cov_xy=cov[1], cov_yy=cov[2],
                         ))
                     except (TypeError, ValueError):
                         continue

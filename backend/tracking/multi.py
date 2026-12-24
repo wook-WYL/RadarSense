@@ -216,8 +216,26 @@ class MultiTargetTracker:
         return primary.core.predict(lead_s) if primary is not None else None
 
     # ------------------------- observation grouping ------------------------
+    def _pair_compatible(self, seed: Observation, other: Observation) -> bool:
+        """Same gate as kalman._pair_compatible (radius clamp + Mahalanobis)."""
+        dist = math.hypot(other.x_m - seed.x_m, other.y_m - seed.y_m)
+        if dist <= self.cfg.fusion_radius_m:
+            return True
+        if dist > 2.0 * self.cfg.fusion_radius_m:
+            return False
+        def cov(o):
+            if getattr(o, "has_covariance", False):
+                return np.array([[o.cov_xx, o.cov_xy], [o.cov_xy, o.cov_yy]], dtype=float)
+            return np.eye(2) * (self.cfg.measurement_std_m ** 2)
+        delta = np.array([seed.x_m - other.x_m, seed.y_m - other.y_m])
+        try:
+            d2 = float(delta @ np.linalg.inv(cov(seed) + cov(other)) @ delta)
+        except np.linalg.LinAlgError:
+            return False
+        return d2 <= 9.21
+
     def _pairs(self, obs: list[Observation]) -> list[list[Observation]]:
-        """Tiny cross-radar pairing: seed + nearest other-radar obs in radius."""
+        """Tiny cross-radar pairing: seed + nearest compatible other-radar obs."""
         pairs: list[list[Observation]] = []
         used: set[int] = set()
         for i, seed in enumerate(obs):
@@ -226,18 +244,39 @@ class MultiTargetTracker:
             cluster = [seed]
             used.add(i)
             best_j = None
-            best_dist = self.cfg.fusion_radius_m
+            best_dist = None
             for j, o in enumerate(obs):
                 if j in used or o.radar_id == seed.radar_id:
                     continue
                 dist = math.hypot(o.x_m - seed.x_m, o.y_m - seed.y_m)
-                if dist <= best_dist:
+                if self._pair_compatible(seed, o) and (best_dist is None or dist < best_dist):
                     best_dist, best_j = dist, j
             if best_j is not None:
                 used.add(best_j)
                 cluster.append(obs[best_j])
             pairs.append(cluster)
         return pairs
+
+    def _explains(self, track: _Slot, cluster: list[Observation],
+                  cx: float, cy: float) -> bool:
+        tx, ty = self._position(track.core)
+        dist = math.hypot(cx - tx, cy - ty)
+        if dist <= self.cfg.fusion_radius_m:
+            return True
+        if dist > 2.0 * self.cfg.fusion_radius_m:
+            return False
+        try:
+            cov = np.array(track.core.P[:2, :2], dtype=float)
+            for o in cluster:
+                if getattr(o, "has_covariance", False):
+                    cov = cov + np.array([[o.cov_xx, o.cov_xy],
+                                          [o.cov_xy, o.cov_yy]], dtype=float) / len(cluster)
+                else:
+                    cov = cov + np.eye(2) * (self.cfg.measurement_std_m ** 2) / len(cluster)
+            delta = np.array([cx - tx, cy - ty])
+            return float(delta @ np.linalg.inv(cov) @ delta) <= 9.21
+        except (AttributeError, TypeError, ValueError, np.linalg.LinAlgError):
+            return False
 
     def update(self, observations: Sequence[Observation], dt_s: float) -> TrackResult:
         if isinstance(dt_s, bool) or not isinstance(dt_s, (int, float)) or not math.isfinite(dt_s) or dt_s <= 0:
@@ -260,13 +299,14 @@ class MultiTargetTracker:
             for track in self._tracks:
                 core = track.core
                 x_pred, P_pred = predicted[track.track_id]
-                S = core._H @ P_pred @ core._H.T + core._R()
-                try:
-                    S_inv = np.linalg.inv(S)
-                except np.linalg.LinAlgError:
-                    continue
+                base = core._H @ P_pred @ core._H.T
                 for index in indices:
                     ob = obs[index]
+                    r_obs = core._R_obs(ob) if hasattr(core, "_R_obs") else core._R()
+                    try:
+                        S_inv = np.linalg.inv(base + r_obs)
+                    except np.linalg.LinAlgError:
+                        continue
                     innovation = np.array([ob.x_m - x_pred[0], ob.y_m - x_pred[1]])
                     d2 = float(innovation @ S_inv @ innovation)
                     if math.isfinite(d2) and d2 <= self.cfg.gate_chi2:
@@ -315,9 +355,9 @@ class MultiTargetTracker:
                 cx = sum(o.x_m for o in cluster) / len(cluster)
                 cy = sum(o.y_m for o in cluster) / len(cluster)
                 # Do not create duplicate tracks for the same radar ghost that
-                # is already within the fusion radius of an existing target.
-                if any(math.hypot(cx - self._position(t.core)[0], cy - self._position(t.core)[1])
-                       <= self.cfg.fusion_radius_m for t in self._tracks):
+                # is already explained by an existing target: within the
+                # fusion radius, or within the combined covariance gate.
+                if any(self._explains(t, cluster, cx, cy) for t in self._tracks):
                     continue
                 core = self._factory()
                 result = core.update(cluster, dt_s)

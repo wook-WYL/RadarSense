@@ -12,6 +12,11 @@ class Observation:
     ``radial_speed_m_s`` is the LD2450 scalar speed along the line of sight
     from ``(origin_x_m, origin_y_m)`` to ``(x_m, y_m)``; positive = moving away.
     Algorithms that do not use speed simply ignore this optional field.
+
+    ``cov_xx/cov_xy/cov_yy`` optionally carry the global-frame position
+    covariance (m^2) of this observation, built from the radar's calibrated
+    range/angle sigmas.  All three must be set together; when absent,
+    algorithms fall back to their configured isotropic measurement std.
     """
     radar_id: str
     x_m: float
@@ -21,6 +26,9 @@ class Observation:
     radial_speed_m_s: float | None = None
     slot: int | None = None
     timestamp_ns: int | None = None
+    cov_xx: float | None = None
+    cov_xy: float | None = None
+    cov_yy: float | None = None
 
     def __post_init__(self):
         for name in ("x_m", "y_m", "origin_x_m", "origin_y_m"):
@@ -31,6 +39,21 @@ class Observation:
             value = self.radial_speed_m_s
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError("observation.radial_speed_m_s must be numeric or None")
+        cov = (self.cov_xx, self.cov_xy, self.cov_yy)
+        if any(v is not None for v in cov):
+            if any(v is None for v in cov):
+                raise ValueError("observation covariance must set cov_xx, cov_xy and cov_yy together")
+            for name, value in zip(("cov_xx", "cov_xy", "cov_yy"), cov):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                        or not math.isfinite(value):
+                    raise ValueError(f"observation.{name} must be a finite number")
+            if self.cov_xx < 0 or self.cov_yy < 0 \
+                    or self.cov_xx * self.cov_yy - self.cov_xy ** 2 < -1e-12:
+                raise ValueError("observation covariance must be positive semidefinite")
+
+    @property
+    def has_covariance(self) -> bool:
+        return self.cov_xx is not None
 
 
 @dataclass
