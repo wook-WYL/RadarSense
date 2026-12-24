@@ -296,6 +296,7 @@ export default function Monitor({
   const global = !view && model?.enabled;
 
   const [selected, chooseKey] = useState(""),
+    [showGimbalTest, setShowGimbalTest] = useState(false),
     [busy, lock] = useState(false),
     [notice, notify] = useState(""),
     [photo, setPhoto] = useState<Photo>();
@@ -594,9 +595,19 @@ export default function Monitor({
         <Timeline exp={exp} p={p} selection={selection} />
       ) : (
         <>
-        <section className="gimbal-test" aria-label="云台方向测试">
-          <strong>云台方向测试</strong>
-          <span>
+        <section
+          className={"gimbal-test" + (showGimbalTest ? " open" : "")}
+          aria-label="云台方向测试"
+        >
+          <button
+            type="button"
+            className="gimbal-toggle"
+            aria-expanded={showGimbalTest}
+            onClick={() => setShowGimbalTest((v) => !v)}
+          >
+            云台方向测试 {showGimbalTest ? "▾" : "▸"}
+          </button>
+          <span className="gimbal-summary">
             direction：
             {s?.gimbal.direction == null ? "未知（需更新后端）" : s.gimbal.direction}
             {" · "}目标方位角：
@@ -608,33 +619,42 @@ export default function Monitor({
               ? "—"
               : s.gimbal.travel_deg.toFixed(1) + "°"}
           </span>
-          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", -30)}>
-            左转 -30°
-          </button>
-          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", 0)}>
-            回中 0°
-          </button>
-          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", 30)}>
-            右转 +30°
-          </button>
-          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("stop")}>
-            停止
-          </button>
-          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("follow")}>
-            恢复自动跟随
-          </button>
-          <small>
-            判定：点「右转 +30°」后云台应朝装置右侧转；若朝左侧转，说明
-            direction 符号反了，把 config.yaml 的 gimbal.direction
-            改为相反值并重启服务。手动瞄准会暂停自动跟随，测完点「恢复自动跟随」。
-          </small>
+          {showGimbalTest && (
+            <div className="gimbal-body">
+              <div className="gimbal-actions">
+                <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", -30)}>
+                  左转 -30°
+                </button>
+                <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", 0)}>
+                  回中 0°
+                </button>
+                <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", 30)}>
+                  右转 +30°
+                </button>
+                <button type="button" disabled={!s || busy} onClick={() => gimbalTest("stop")}>
+                  停止
+                </button>
+                <button type="button" disabled={!s || busy} onClick={() => gimbalTest("follow")}>
+                  恢复自动跟随
+                </button>
+              </div>
+              <small>
+                判定：点「右转 +30°」后云台应朝装置右侧转；若朝左侧转，说明
+                direction 符号反了，把 config.yaml 的 gimbal.direction
+                改为相反值并重启服务。手动瞄准会暂停自动跟随，测完点「恢复自动跟随」。
+              </small>
+            </div>
+          )}
         </section>
         <footer className="controls">
-          {ids.map((id) => (
-            <Info key={id} id={id} d={s?.radars[id]} name={"雷达 " + id} />
-          ))}
-          <Info name="相机" d={cam} />
-          <Info name="云台" d={s?.gimbal} />
+          <div className="ctl-group ctl-status" aria-label="设备状态">
+            {ids.map((id) => (
+              <Info key={id} id={id} d={s?.radars[id]} name={"雷达 " + id} />
+            ))}
+            <Info name="相机" d={cam} />
+            <Info name="云台" d={s?.gimbal} />
+          </div>
+          <div className="ctl-group ctl-tracking" aria-label="跟踪设置">
           <label title="跟踪自动驱动云台；手动 aim/stop 后会暂停，可在此恢复或暂停">
             自动联动
             <button
@@ -682,6 +702,8 @@ export default function Monitor({
                   : "未知"}
             </button>
           </label>
+          </div>
+          <div className="ctl-group ctl-actions" aria-label="记录操作">
           <button disabled={!connected || busy} onClick={() => post(true)}>
             <Camera />
             手动抓拍
@@ -702,6 +724,7 @@ export default function Monitor({
             </strong>
           )}
           {s?.recording.error && <small>存储异常</small>}
+          </div>
         </footer>
         </>
       )}
