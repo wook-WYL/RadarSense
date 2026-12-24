@@ -29,6 +29,15 @@ class Observation:
     cov_xx: float | None = None
     cov_xy: float | None = None
     cov_yy: float | None = None
+    # Raw local LD2450 fields, if available (fallbacks are derived from origin
+    # and projected position).  Used by layer-1 near-field/sector-edge filters.
+    local_range_m: float | None = None
+    local_angle_deg: float | None = None
+    # Set by the adapter after the four-layer defense pre-filter.  Edge/low
+    # confidence observations may update an existing track but cannot start one;
+    # allow_initiation is false during gimbal motion and post-motion cooldown.
+    low_confidence: bool = False
+    allow_initiation: bool = True
 
     def __post_init__(self):
         for name in ("x_m", "y_m", "origin_x_m", "origin_y_m"):
@@ -50,6 +59,14 @@ class Observation:
             if self.cov_xx < 0 or self.cov_yy < 0 \
                     or self.cov_xx * self.cov_yy - self.cov_xy ** 2 < -1e-12:
                 raise ValueError("observation covariance must be positive semidefinite")
+
+        for name in ("local_range_m", "local_angle_deg"):
+            value = getattr(self, name)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError(f"observation.{name} must be finite numeric or None")
+        if not isinstance(self.low_confidence, bool) or not isinstance(self.allow_initiation, bool):
+            raise ValueError("observation.low_confidence/allow_initiation must be bool")
 
     @property
     def has_covariance(self) -> bool:

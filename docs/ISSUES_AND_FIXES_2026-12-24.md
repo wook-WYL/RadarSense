@@ -111,4 +111,64 @@
 - [ ] systemd 模板安装后重启恢复验证。
 - [ ] 现场标定：真值点采集 → 工具拟合 → 留出验证达标 → 写回配置开启
       calibration → 重叠区 S 形行走验收（投影差/航迹连续性）。
-- [ ] fix 分支三项云台干扰验收（合并决策后）。
+- [ ] fix 分支三项云台干扰验收（已手工合并进本分支，fix 分支保留；见文末追加记录）。
+
+## 追加记录：合并 fix 云台干扰防御（2026-12-24）
+
+> 用户要求：把 `fix/gimbal-near-interference-tracking`（HEAD `f467b11`，
+> 基线 `6b4ef8b`）合进本分支 `feat/geometry-calibration-and-hardening`
+> （合并前 HEAD `0f52956`），**fix 分支继续保留**，不删除、不改动；
+> `main` 与 `feature/raspberry-pi-integration` 亦不动。
+
+### 合并方式与冲突
+- 先建 PR #1（base=本分支，head=fix 分支）检查，GitHub 报告
+  `mergeable_state=dirty`，故未强行 PR 合并，改为逐文件三方对照
+  （基线 `6b4ef8b` / feat 版 / fix 版）手工合并后提交到本分支，
+  PR #1 随后关闭并注明已手工合并、fix 分支保留。
+- fix 相对基线改动 21 个文件；其中 feat 未动的文件直接取 fix 版
+  （含新增 `backend/tracking/defense.py`、`tests/test_near_defense.py`）；
+  `config.yaml`、`backend/main.py`、`README.md` 三方自动合并无冲突
+  （配置同时保留标定段、`max_frame_age_s=0.25` 与四层防御参数、
+  云台轴心 `center_y_m=-0.12` 两处同步；main 同时保留 token 认证与
+  把 `gimbal` 传入 `TrackingService`）。
+- 冲突文件 4 个，共 10 处，处理原则：两边功能都保留，参数取更保守者：
+  1. `backend/tracking/models.py`（2 处）：`Observation` 同时保留协方差
+     字段（feat）与局部距离/角度、低可信、允许起始字段（fix），两组
+     校验都保留，`has_covariance` 属性保留。
+  2. `backend/tracking/service.py`（3 处）：观测先按时间戳排序（feat）
+     再过四层预过滤（fix）；构造观测同时填协方差（feat）与局部
+     距离/角度（fix）。
+  3. `backend/tracking/multi.py`（4 处）：
+     - 配对：取更保守判据——同帧 A+B 距离严格 < fusion_radius
+       （fix 双雷达互证）且协方差兼容（feat 马氏门限）才配对；
+       已有航迹的融合聚类仍走 kalman 的协方差门限，不受影响。
+     - `_explains`（feat 协方差重复轨抑制）与 `_update_initiation`
+       （fix 多帧确认）都保留，并把 `_explains` 接入起始候选的
+       重复检查，替代原固定半径检查。
+     - 关联门控：保留 fix 硬新息上限/径向速度一致性/滑行上限，
+       马氏门限改用每观测自身协方差（feat `base + R_obs`），
+       不再用统一 `core._R()` 预计算。
+     - 建轨：采用 fix 多帧确认（单雷达 5 帧、A+B 互证 3 帧），
+       取代 feat 即时建轨；即时建轨的重复抑制逻辑已由上一条保留。
+  4. `docs/DEPLOYMENT_AND_CALIBRATION.md`（1 处）：feat 标定流程保留
+     为 §9，fix 云台干扰章节顺延为 §10（子节同步改号），README/
+     DEVELOPMENT/USER_GUIDE/tracking 文档中的部署文档 §9 引用
+     同步改为 §10。
+
+### 合并后状态与待验证
+- 本分支同时含：几何标定/协方差融合/时间戳/解析校验/token 认证/
+  systemd 模板/标定工具（feat）+ 云台干扰四层防御（fix）。
+- `fix/gimbal-near-interference-tracking` 分支保留未删、HEAD 未变
+  （合并后已核对）；第 9 项「fix 分支未合并」自此关闭为
+  「已手工合并进 feat 分支，fix 分支保留」。
+- 静态自检：改动 Python 文件 `py_compile` 语法检查通过（不 import
+  仓库代码）；**未运行测试**。合并后测试总数 = fix 记录 86 项 +
+  feat 新增标定测试，确切数字待本地运行确认，文档中 86 项为
+  fix 分支历史记录。
+- 建议运行：`python -m unittest discover -s tests -v`（重点
+  `test_near_defense`、`test_calibration`、`test_target_modes`、
+  `test_tracking`），前端 `npm run check && npm run build`。
+- 三项云台干扰实机验收仍待做（见部署文档 §10.3）：无人云台连续
+  往返 2 分钟零确认航迹；人 3 m 云台自动跟随航迹不跳近场；
+  人 5 m→1 m 航迹连续不被抢。供电欠压（第 8 项）未解决前，
+  验收与标定数据可信度受限。

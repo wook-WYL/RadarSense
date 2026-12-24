@@ -129,7 +129,7 @@ tracking:
 
 ### 7.2 自动云台跟随桥接
 
-- `backend/gimbal_follow.py`：`GimbalFollowConfig.from_mapping` 校验 `tracking.gimbal_follow`：enabled(bool, 当前 config 为true)、center_x_m/center_y_m(m,默认0=全局原点/云台转轴名义位置，实物需标定)、rate_hz20、hold_ms300、max_track_age_s0.5。桥接线程不属于跟踪算法/云台协议层，只调用二者的公开接口。
+- `backend/gimbal_follow.py`：`GimbalFollowConfig.from_mapping` 校验 `tracking.gimbal_follow`：enabled(bool, 当前 config 为true)、center_x_m/center_y_m(m，2026-12-24机械后移后默认 `(0,-0.12)`，与排除圆圆心同步；实测后需改)、rate_hz20、hold_ms300、max_track_age_s0.5。桥接线程不属于跟踪算法/云台协议层，只调用二者的公开接口。
 - 每 tick：gimbal端口不存在→清目标停发(`gimbal_unavailable`)；tracking非running/无latest→`no_track`；latest未初始化或状态非tracking/coasting→`tracking_lost`+clear_target；last_update_age_s>max→`stale_track`+clear_target；否则取predicted_x/y（缺失用x/y），有限性检查，`bearing=degrees(atan2(px-center_x,py-center_y))`，`set_target_bearing(bearing,hold_ms=300)`刷新租约，最后状态`active`，记录last_bearing_deg/last_input_x_m/last_input_y_m/commands/last_action_age_s。云台服务再按10Hz、180°/s限速、TTL350ms发送PAN_SET并等ACK。
 - `GET /api/gimbal/follow` 状态；`POST /api/gimbal/follow {"enabled":true|false}` 恢复/暂停；false时pause→clear_target→gimbal.request_stop()发STOP；`/api/gimbal/aim`和`/api/gimbal/stop`先pause自动跟随，再次POST true恢复；`/api/status`有`gimbal_follow`摘要。**2026-12-21后续**：前端底栏“自动联动”开关已接线（真实enabled→POST follow），并可暂停/恢复；安全停止不发心跳靠TTL，但立即禁用用POST follow false。
 - **实机诊断**：真实STOP ACK正确；PAN_SET/PAN ACK 20/20（10–12ms、0超时/0协议错）；开启桥接后`gimbal_follow.state=active`，`last_bearing_deg`与`travel_deg`随有效track变化且`frames_sent==acks_ok`；POST follow false后最后命令STOP、frames_sent稳定不增，再true恢复。结论：此前“不联动”是Pi侧缺少桥接代码（本轮已实现），不是下位机问题。**Pi供电**：同期 `vcgencmd get_throttled=0x50000`、dmesg多次Undervoltage、多次重启/掉线，须先修供电/舵机独立电源，否则任何联动都会中断。
@@ -191,3 +191,78 @@ tracking:
 - `tests/test_tracking.py`：B 的 MATLAB 数值回归（x/vx/P 对齐）、初始化 focus/fusion、位置门限/coasting/lost/重捕、预测；D 禁用速度与 B 逐位一致、缺失速度回退、坏速度门限拒绝并回滚到 B 后验、第一帧速度改善、部分速度/重复雷达保护、异常速度不抛错；TrackingService 运行时 B→D→B 切换/reset/fallback 计数、未知算法拒绝、自定义 ECHO 算法注册与切换、无几何/禁用状态。
 - 之前的 `tests/test_geometry.py`、`test_gimbal.py`、`test_gimbal_pty.py`、`test_serial_detect.py` 继续回归通过；总计见提交说明/测试输出。
 - 尚未验证真实 LD2450、实际运动轨迹、真实噪声/丢帧下的精度；上线前按部署标定文档先采数据、跑 B、标定 σ_v 后再切换 D。
+
+
+## 10. 云台近距离干扰抑制（四层防御，2026-12-24，分支 `fix/gimbal-near-interference-tracking`）
+
+### 10.1 问题现象与根因（几何/多径）
+
+- H65 相机装在水平云台上，云台/相机转动时，LD2450 雷达会把这个运动中的近距离金属/电机/支架及多径反射当成一个或多个**近距离运动目标**。旧 B/D 关联主要使用当前位置预测协方差下的马氏门限；只要这个新观测落在门限内，就会被当成原有远处目标的更新，或者以很高权重把远处航迹的位置拉向云台附近，即 **track stealing/航迹被吸走**。云台和相机还会随新航迹继续转，形成“近处假目标驱动云台→云台再制造近处观测”的正反馈。
+- 机械几何（本轮已确认的实测背景）：原云台轴心在全局 (0,0)，距每台雷达约 213 mm，相对雷达朝向约 60.4°——正压 LD2450 ±60° 扇区边缘/近场强反射区。机械优化后云台/相机轴后移到 `(0,-0.12)m`、相机抬高约 `120mm`、底框 `700×500mm`。因此排除圆圆心与自动跟随轴心都改为 `(0,-0.12)`；但**机械尺寸/反射仍存在**，不能只靠移轴解决，需要四层软件防御。两个中心都是配置项，实测有偏差时须同时更新。
+- 不能质疑/改动名义雷达几何（中心距 425mm、yaw +31.25°/-31.25°、扇区±60°）与 A/B 融合门限 350mm；本次不改这些值，只增加近场预过滤、运动联动、严格关联门控和航迹起始确认。
+
+### 10.2 四层防御落在哪、各自解决什么
+
+| 层 | 代码落点 | 行为 |
+|---|---|---|
+| 1 观测预过滤 | `backend/tracking/defense.py` 的 `NearFieldConfig`、`GimbalExclusionConfig`、`ObservationFilter`；`service.py::_collect` 把原始局部 `distance_m/angle_deg` 写入 `Observation.local_range_m/local_angle_deg`，每控制节拍在 `_algorithm.update` **之前** `apply` | 雷达局部 range < `near_gate_m` 直接丢；全局 `hypot(x,y)<global_near_radius_m` 或 `y<global_min_y_m` 丢；落入云台排除圆（静止半径/运动放大半径）丢；`|local_angle|>edge_angle_deg` 的观测保留但标 `low_confidence=True,allow_initiation=False`：可维持已有航迹，不能起始新航迹；运动期观测 `allow_initiation=False` 但可更新旧航迹。每节拍过滤计数/累计计数写 `status.tracking.defense`。 |
+| 2 云台运动联动 | `GimbalService._send_pan`（发送运动命令的时间戳、成功 PAN_SET ACK 的 applied_travel 与时间→`motion_snapshot()/status.motion`）；`GimbalMotionGate`（`defense.py`）+ `TrackingService.run` | `GimbalService` 用 ACK 实际 `applied_travel_deg` 相邻样本差/时间算 `omega_deg_s`（超过 stale 窗口视为0）；记录“实际改变行程”的 PAN_SET 下发时 `last_motion_command_ns`。`GimbalMotionGate`：`|omega|>omega_threshold_deg_s` 或运动命令年龄≤`blanking_after_cmd_ms` 即 motion；motion 结束后还需等待 `init_resume_delay_ms` 才允许新航迹计数。运动期/冷却期旧航迹照常预测/更新，但新号 `allow_initiation=False`。 |
+| 3 关联门控/防吸 | `backend/tracking/multi.py::MultiTargetTracker.update`（默认 single 由 `SingleTargetTracker` 包装同一引擎） | 对每条已确认航迹先 `core._predict_state(dt)`：硬位置门 `distance ≤ max(max_innovation_m, v_max_m_s*dt+3σ)`（σ=预测位置最大方向标准差）、马氏门限 `d²≤mahalanobis_gate=9.21`；径向速度一致时预测径向速度=`v_pred·e_obs`，若 `|v_obs−v_pred_radial|>radial_speed_diff_max_m_s` 且位置创新>0.2m 拒绝。拒绝的观测不进 core.update，进入未关联池；航迹本步纯预测滑行；连续 `missed_frames>max_coast_frames=5` 才移除；窗内合格观测命中即恢复。 |
+| 4 航迹起始确认 | `backend/tracking/multi.py::_update_initiation`＋`_Tentative` | 新号先进入 tentative，连续合格帧每帧命中计数；帧间 tentative 中心位移必须 `<max_step_m=0.35m`（否则断 streak 重计）；单雷达需 `confirm_frames=5` 连续命中；某帧 A+B 两路观测种子/配对投影差严格 `<350mm`（`fusion_radius_m`，本层 `_pairs` 用 `<`）时 `dual_seen=True`，可用 `confirm_frames_dual=3`。扇区边缘 low_confidence、云台运动/恢复冷却 allow_initiation=False、近场/排除圆已过滤的观测都不计数。连续帧必须有合格观测，中间空帧/低可信帧会结束旧 tentative；已确认候选半径350mm内的重复同雷达槽不再生新轨。 |
+
+- 第2层的数据来源：优先 `GimbalService` 的实际下发命令与ACK应用行程；不是猜测跟踪器的期望角。`gimbal.motion` 同时暴露于 `/api/gimbal/status`，`TrackingService` 每节拍读取 `motion_snapshot`。若没有云台对象/反馈，gate 视为无运动（不阻塞），但真实部署 `main` 会把 `GimbalService` 传入 `TrackingService`。
+- **单目标选观测的注意事项（关键）**：默认 `SingleTargetTracker` 给内部 `MultiTargetTracker` 传 `association_metric="euclidean"`：第1层过滤后，每条雷达观测先经过第3层全部硬/马氏/速度门限，再按**距航迹预测位置的欧氏距离最近**分配给航迹；**绝不按原始雷达距离最近、slot编号或信号强弱选**（那正是云台近处鬼影抢主航迹的路径）。只有一个主目标对外可见；内部候选仍为多目标选择/回退服务但不会把近处云台反射升级为主目标。Multi 模式保留马氏代价做数据关联；两种模式都受第1-4层约束。无航迹时按原有起始偏好（双雷达互证、焦点）选 tentative，但必须满足第2层运动空白与第4层确认。
+- 新增 `Observation` 字段（`models.py`）：`local_range_m/local_angle_deg/low_confidence/allow_initiation`，仅用于防御预过滤；原 x/y/radial_speed等契约保持。
+
+### 10.3 全部新增/调整配置（`config.yaml` 的 `tracking`）
+
+> 命名沿用仓库嵌套映射；默认值均为初始工程值，**需现场标定**，不是已证明最优。调大“更严格”不一定更好：可能延迟真正目标或漏检。
+
+| 参数 | 默认 | 物理含义/调参方向/机械联动 |
+|---|---:|---|
+| `near_gate_m` | 0.45 m | 雷达本地距离下限；调大过滤更多近场反射，但会杀掉贴近的真实目标（5→1m验收要求1m不能误杀，故初始0.45）。 |
+| `global_near_radius_m` | 0.50 m | 全局投影到原点距离下限；调大更严格，可能会杀掉1m内真人；与近场/机械安装高度关联。 |
+| `global_min_y_m` | 0.30 m | 全局Y下限（雷达前方为+Y）；调大过滤更多雷达后/云台底座侧，过大会漏近处真人。 |
+| `gimbal_exclusion.center_x_m` | 0.0 m | 排除圆/云台轴X；需与`tracking.gimbal_follow.center_x_m`同步（本项默认相同）。机械实测后改。 |
+| `gimbal_exclusion.center_y_m` | -0.12 m | 排除圆/云台轴Y；机械优化后后移，**必须同时与`gimbal_follow.center_y_m`一致**；重新量轴心后改。 |
+| `gimbal_exclusion.radius_m` | 0.20 m | 云台静止时排除半径；调大保护更强但可能把身边真人/近场有效目标滤掉。 |
+| `gimbal_exclusion.radius_moving_m` | 0.28 m | 云台运动期放大半径（转动反射更强/位置更飘）；调大更保守，过大会扩大近场盲区。 |
+| `gimbal_motion.omega_threshold_deg_s` | 2.0 °/s | 由ACK行程样本得到的云台角速度阈值；调小更敏感（更多冻结起始），调大只有快速转动才触发。 |
+| `gimbal_motion.blanking_after_cmd_ms` | 300 ms | 实际改变行程的PAN_SET命令后，即便omega未超阈值仍算运动期的时长；调大更保守、延迟更久；太短可能漏掉启动瞬间反射。 |
+| `gimbal_motion.init_resume_delay_ms` | 200 ms | 运动标记结束后，额外冷却多久才重新累计新航迹起始；调大更稳但目标出现延迟更久；0则立即恢复。 |
+| `association.max_innovation_m` | 0.35 m | 位置创新硬下限（与新息公式取max）；调大允许更快机动但更容易被近处观测拉走；调小更防吸但快速真实运动可能滑行。 |
+| `association.v_max_m_s` | 3.0 m/s | 新息公式速度项；调大允许更快真目标，过大会放宽防吸门。 |
+| `association.mahalanobis_gate` | 9.21 | 2自由度卡方门（约99%置信）；调大更宽松、更容易关联，调小更严格/可能漏真目标。B/D核心原有的13.816仅作内部后备；外层实际先按9.21过滤。 |
+| `association.radial_speed_diff_max_m_s` | 1.5 m/s | 径向速度一致性门；调大容忍Doppler噪声，但可能放行云台“快速近目标”；调小更严格但速度噪声可能误拒。 |
+| `association.max_coast_frames` | 5 帧 | 连续miss超过5才删航迹；调大抗遮挡更强但被盗/旧点滞留更久；调小更快清除但遮挡后更易丢。 |
+| `initiation.confirm_frames` | 5 帧 | 单雷达连续合格命中数；调大抗假目标更强但新目标出现延迟（10Hz约多0.1s/帧）；调小更快但假目标风险高。 |
+| `initiation.confirm_frames_dual` | 3 帧 | 出现A+B同帧<350mm互证后的确认帧数，必须≤confirm_frames；调小更快但依赖双雷达质量；调大更保守。 |
+| `initiation.max_step_m` | 0.35 m | 相邻tentative中心允许位移；调大忍耐更快目标但弱化连续确认；调小更严格但快速行人可能起不来。 |
+| `initiation.max_tentative` | 6 条 | 未确认候选池上限（CPU/内存约束）；调大容纳更多同时出现目标，过大可能增加噪声假候选计算；confirmed仍受`max_tracks:3`限制。 |
+| `tracking.gimbal_follow.center_x_m` | 0.0 m | 自动跟随方位计算的云台轴X；须与`gimbal_exclusion.center_x_m`一致，机械重测同步改。 |
+| `tracking.gimbal_follow.center_y_m` | **-0.12 m**（本次从0调整） | 自动跟随轴Y；机械后移后必须是-0.12；如果只改这一项不改排除圆或反之会方位偏差/排除圆错位。 |
+
+- 原有 `gate_chi2:13.816/fusion_radius_m:0.35/prefer_dual.../max_missed_frames/reacquire.../selection...` 保留；本次没有放宽融合350mm，新增外层 `association.mahalanobis_gate=9.21` 在 wrapper 关联阶段先收紧。Direct `CVKalmanTracker` 单元数值回归仍保留原默认，生产默认 single/multi 均经 wrapper 的四层。
+
+### 10.4 实机验收标准与记录方法（**待实机完成，不得以单元测试替代**）
+
+| 标准（必须现场完成） | 记录/判定方法 |
+|---|---|
+| **无人、云台连续往返转动2分钟：确认航迹数=0** | 记录起始时间/云台手动往返程序（例如aim ±角度或连续sweep，确保覆盖运动段和停止后冷却）；每≥100ms采样 `/api/tracking/status`（或 `/api/status.tracking`）记录 `latest.initialized/status/tracks/track_id/details.track_count/details.tentative_count`。无人期间任何 `initialized=true/status=tracking` 或已确认候选数>0即失败；记录总帧数、假航迹数、出现时刻/坐标、`defense.totals`（near/exclusion/edge/init_blocked）与 `gimbal.motion`、`gimbal_follow.state`。预期：运动期init_blocked/排除计数增加，恢复200ms后仍0航迹。 |
+| **人在3m处、云台自动跟随：航迹不跳到0.5m内** | 目标站在/缓动3m参考点；记录目标真实距离（卷尺/地面标记）、`latest.x_m/y_m`、`gimbal.travel_deg/target_bearing`、`gimbal_follow.state`、`defense`、`used_radars/used_measurements/reinitialized`。统计运动段内track估计的 `hypot(x,y)` 低于0.5m的次数/最短距离；任何一次跳到0.5m内（尤其伴随gimbal刚转动）即失败；同时保存相机录屏/截图确认镜头方向。 |
+| **人从5m走到1m：航迹连续不断、不被吸、近距离门不误杀** | 沿预定直线从y≈5m走到y≈1m（如1m/s，约4s），每100ms记录track `x/y/status/missed_frames/reinitialized/track_id`与现场视频/时间戳。判定：整个行走过程 `status=tracking`（允许≤max_coast_frames短暂滑行但不得 `lost` 或新track_id无合理重建）；位置沿人运动方向连续，不出现向云台/0.5m内的跳变；到达1m时仍 `initialized=true` 且 `hypot>0.8m`（1m真目标未被`near_gate_m/global_near_radius_m`误杀）。若失败记录首个丢轨/重捕步骤及当时 `defense.totals`/gimbal motion。 |
+| 投影差/融合质量记录 | 同一人物在真实交叠区时，记录 `/api/radar/latest` A/B各自 `global_x_m/global_y_m`，计算 `hypot(A-B)`；`<=350mm`才允许A+B融合，`used_radars`应同时含A/B；记录分布（中位/95分位/失败样例）而不是只看一次。若差>350mm先标定安装几何，不准调大融合门限。 |
+
+- 记录原始数据建议用现有“开始记录”存 frames，再导出CSV/JSONL；实时另端100ms HTTP/WS日志便于看 `defense.totals/last` 与gimbal motion。验收报告写日期、机械中心(camera/gimbal)、git分支、配置哈希、环境/供电状态、每项通过/失败、假航迹次数、吸航迹最短距离、投影差统计。仅做本机启动烟测≠实机验收，详见 `docs/HARDWARE_DEBUG_LOG.md`。
+
+### 10.5 已知局限（必须随部署说明保留）
+
+- **多径鬼影可能在远处**：LD2450在云台转动/金属环境可能产生不只落在`<0.5m`或排除圆的鬼影，远处的鬼影可能通过第1层；第3/4层用位置/速度门控和连续确认抑制，但不能保证识别所有多径。若持续远处鬼影，需查环境/反射/机械遮挡，不能只调大近距离阈值。
+- **边缘降权可能延迟侧方真目标起始**：`|angle|>55°`的观测只维持已有航迹不能起新号；真实人从扇区边缘进入需先走到低可信区外连续确认，因此比中央首次出现慢/可能一开始不显示。若现场确认真目标只在边缘出现，先评估安装，不可直接取消edge降权。
+- **确认延迟/运动期盲区**：单雷达5帧、10Hz约0.4–0.5s才能确认；双雷达约0.2–0.3s；云台运动期及结束后200ms不计数，运动结束后新目标可能额外延迟；快速进出/遮挡可能因不连续重置tentative。若真实应用需要更快反应，需在安全与误报间权衡参数并现场验证。
+- **参数是初始值需实机标定**：0.45/0.50/0.30/0.20/0.28/55°/2°/300/200ms、0.35/3.0/9.21/1.5/5帧、5/3/0.35m等未经现场噪声/多径统计标定；未完成验收前不能宣称已解决。机械后移(0,-0.12)是给定实测背景，若后续机械再改须同时更新`gimbal_follow.center_*`与`gimbal_exclusion.center_*`并重测。
+- **旧物理/供电问题仍独立**：先前欠压/重启、USB掉线、A/B投影差标定等在调试日志记录；四层防御不修复供电/机械松动。当前只做了软件单元/回环与启动烟测，不能替代上表人工实机验收。
+
+### 10.6 版本/变更记录
+
+- **2026-12-24，分支 `fix/gimbal-near-interference-tracking`**：初始实现云台近距离干扰四层防御（近场/排除圆/边缘预过滤、云台ACK/指令运动联动与冷却、硬新息+9.21马氏+径向速度一致性+max_coast5关联门控、5帧/双雷达3帧起始确认），同步机械中心`(0,-0.12)`到`gimbal_follow`与排除圆，新增完整配置注释、`Observation`局部字段与`/api/status tracking.defense`诊断；新增`tests/test_near_defense.py`18项和回环motion反馈测试，总86项通过；未改雷达名义几何/350mm融合门限。文档新增本节、部署文档§10、README/USER_GUIDE/DEVELOPMENT/HARDWARE_DEBUG_LOG本轮记录。**实机验收（无人2min/3m跟随/5→1m行走）待执行**。

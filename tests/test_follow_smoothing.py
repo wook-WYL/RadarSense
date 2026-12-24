@@ -16,7 +16,7 @@ def set_bearing(tracker, degrees):
 class FollowSmoothingTests(unittest.TestCase):
     def test_lowpass_and_deadband_reduce_small_bearing_jitter(self):
         tr, gb = FakeTracking(), FakeGimbal()
-        bridge = GimbalFollowBridge({"enabled": True, "smoothing_alpha": 0.5,
+        bridge = GimbalFollowBridge({"enabled": True, "center_x_m": 0.0, "center_y_m": 0.0, "smoothing_alpha": 0.5,
                                      "deadband_deg": 0.0, "reset_jump_deg": 30.0}, tr, gb)
         set_bearing(tr, 10.0)
         bridge._tick()
@@ -37,7 +37,7 @@ class FollowSmoothingTests(unittest.TestCase):
 
     def test_deadband_holds_output_for_subthreshold_jitter(self):
         tr, gb = FakeTracking(), FakeGimbal()
-        bridge = GimbalFollowBridge({"enabled": True, "smoothing_alpha": 0.5,
+        bridge = GimbalFollowBridge({"enabled": True, "center_x_m": 0.0, "center_y_m": 0.0, "smoothing_alpha": 0.5,
                                      "deadband_deg": 1.0, "reset_jump_deg": 30.0}, tr, gb)
         set_bearing(tr, 10.0)
         bridge._tick()
@@ -49,7 +49,7 @@ class FollowSmoothingTests(unittest.TestCase):
 
     def test_target_loss_resets_filter_for_next_fresh_target(self):
         tr, gb = FakeTracking(), FakeGimbal()
-        bridge = GimbalFollowBridge({"enabled": True, "smoothing_alpha": 0.3,
+        bridge = GimbalFollowBridge({"enabled": True, "center_x_m": 0.0, "center_y_m": 0.0, "smoothing_alpha": 0.3,
                                      "deadband_deg": 0.0, "reset_jump_deg": 30.0}, tr, gb)
         set_bearing(tr, 10.0)
         bridge._tick()

@@ -9,7 +9,10 @@ from tests.test_tracking import FakeRadar, observation, target_frame
 
 
 BASE = {"fusion_radius_m": 0.35, "gate_chi2": 13.816, "init_focus_m": (0.0, 3.0),
-        "max_missed_frames": 10, "reacquire_after_missed_frames": 3}
+        "max_missed_frames": 10, "reacquire_after_missed_frames": 3,
+        # Existing tests below exercise selection/multi features, not the new
+        # initiation countdown; dedicated defense tests use default 5/3.
+        "initiation": {"confirm_frames": 1, "confirm_frames_dual": 1}}
 
 
 def dual_target(x, y, slot=1):
@@ -19,7 +22,7 @@ def dual_target(x, y, slot=1):
 
 class MultiTargetTests(unittest.TestCase):
     def test_multi_mode_keeps_two_tracks_with_stable_ids_across_slot_renames(self):
-        tracker = MultiTargetTracker({"max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
+        tracker = MultiTargetTracker({**BASE, "max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
         r = tracker.update(dual_target(-1.0, 3.0, 1) + dual_target(1.0, 3.0, 1), 0.1)
         self.assertTrue(r.initialized)
         self.assertEqual(len(r.tracks), 2)
@@ -41,7 +44,7 @@ class MultiTargetTests(unittest.TestCase):
         json.dumps(payload)
 
     def test_single_radar_duplicate_is_not_born_as_second_track(self):
-        tracker = MultiTargetTracker({"max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
+        tracker = MultiTargetTracker({**BASE, "max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
         r = tracker.update([observation("A", 0.30, 3.0),
                             observation("B", 0.305, 3.0),
                             observation("A", 0.305, 3.0)], 0.1)
@@ -51,7 +54,7 @@ class MultiTargetTests(unittest.TestCase):
         self.assertEqual(len(r.used_radars), len(set(r.used_radars)))
 
     def test_lost_track_is_removed_and_primary_moves_to_survivor(self):
-        tracker = MultiTargetTracker({"max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
+        tracker = MultiTargetTracker({**BASE, "max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
         r = tracker.update(dual_target(-1.0, 3.0) + dual_target(1.0, 3.0), 0.1)
         self.assertEqual([t.track_id for t in r.tracks], [1, 2])
         for _ in range(12):
@@ -61,7 +64,7 @@ class MultiTargetTests(unittest.TestCase):
         self.assertAlmostEqual(r.x_m, 1.0, delta=0.05)
 
     def test_primary_hands_off_to_actively_measured_track_when_old_only_coasts(self):
-        tracker = MultiTargetTracker({"max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
+        tracker = MultiTargetTracker({**BASE, "max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
         r = tracker.update(dual_target(-1.0, 3.0) + dual_target(1.0, 3.0), 0.1)
         self.assertEqual(r.track_id, 1)
         # Both old targets vanish; a new dual-radar target appears elsewhere.
@@ -73,7 +76,7 @@ class MultiTargetTests(unittest.TestCase):
         self.assertAlmostEqual(r.x_m, 2.5, delta=0.02)
 
     def test_reset_clears_tracks_and_ids(self):
-        tracker = MultiTargetTracker({"max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
+        tracker = MultiTargetTracker({**BASE, "max_tracks": 3}, lambda: CVKalmanTracker(BASE), "B")
         tracker.update(dual_target(0.5, 3.0), 0.1)
         self.assertEqual(tracker.predict(0.1), (tracker.predict(0.1)))  # both finite or None
         tracker.reset()
@@ -91,7 +94,8 @@ class TrackingModeTests(unittest.TestCase):
         }}
         cfg = {"enabled": True, "algorithm": "B", "target_mode": mode,
                "rate_hz": 50, "poll_hz": 200, "max_frame_age_s": 2.0,
-               "init_focus_m": (0.0, 2.0)}
+               "init_focus_m": (0.0, 2.0),
+               "initiation": {"confirm_frames": 1, "confirm_frames_dual": 1}}
         return TrackingService(cfg, model, radars), radars
 
     def test_runtime_switch_single_to_multi_and_validation(self):

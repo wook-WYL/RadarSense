@@ -326,7 +326,8 @@ class TrackingServiceTests(unittest.TestCase):
         model = {"enabled": True, "radars": {"A": {"x_m": A[0], "y_m": A[1], "yaw_deg": 31.25},
                                               "B": {"x_m": B[0], "y_m": B[1], "yaw_deg": -31.25}}}
         cfg = {"enabled": True, "algorithm": "B", "rate_hz": 50, "poll_hz": 200,
-               "max_frame_age_s": 2.0, "max_missed_frames": 5}
+               "max_frame_age_s": 2.0, "max_missed_frames": 5,
+               "initiation": {"confirm_frames": 1, "confirm_frames_dual": 1}}
         svc = TrackingService(cfg, model, radars)
         self.assertIsInstance(svc._algorithm, TrackerAlgorithm)
         svc.start()
@@ -393,7 +394,8 @@ class TrackingServiceTests(unittest.TestCase):
         registry = default_registry()
         registry.register("ECHO", lambda cfg: EchoAlgorithm(cfg))
         cfg = {"enabled": True, "algorithm": "ECHO", "rate_hz": 50, "poll_hz": 200,
-               "max_frame_age_s": 2.0}
+               "max_frame_age_s": 2.0,
+               "initiation": {"confirm_frames": 1, "confirm_frames_dual": 1}}
         svc = TrackingService(cfg, model, radars, registry=registry)
         self.assertIsInstance(svc._algorithm, EchoAlgorithm)
         svc.start()

@@ -13,6 +13,7 @@ BASE = {
     "max_missed_frames": 10,
     "reacquire_after_missed_frames": 3,
     "selection": {"grace_frames": 2, "motion_window_s": 1.5, "switch_margin_m": 0.05},
+    "initiation": {"confirm_frames": 1, "confirm_frames_dual": 1},
 }
 
 
@@ -141,7 +142,8 @@ class SelectionServiceTests(unittest.TestCase):
         }}
         cfg = {"enabled": True, "algorithm": "B", "target_mode": "single",
                "rate_hz": 50, "poll_hz": 200, "max_frame_age_s": 2.0,
-               "init_focus_m": (0.0, 2.2), "selection": BASE["selection"]}
+               "init_focus_m": (0.0, 2.2), "selection": BASE["selection"],
+               "initiation": BASE["initiation"]}
         svc = TrackingService(cfg, model, radars)
         svc.start()
         try:

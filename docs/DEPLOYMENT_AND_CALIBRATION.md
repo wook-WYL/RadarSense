@@ -31,7 +31,7 @@
 
 - 全局 X 向右、Y 向前；原点为两雷达名义封装中心连线的中点；`atan2(X,Y)` 度，0°=+Y，右偏为正。局部 x 右、y 前；LD2450 原始 X 正值对应面向雷达时的右侧，Y 正向前；速度原始径向，正=远离。
 - MATLAB 基准中 `pose.x/y` 是**封装几何中心**，探测原点 `O=C+R[0;L/2]`；本项目 `/api/geometry` 返回的 `radars.A.x_m/y_m` 是投影实际使用的**前端面原点**，同时给出 `center_x_m/center_y_m` 方便和卷尺实测的中心位置对照。两者不要混用。
-- 全球坐标系原点/云台转轴暂约定为雷达中心中点；如果机械云台转轴和该点有偏移，自动跟随桥接已使用 `tracking.gimbal_follow.center_x_m/center_y_m`（默认0），必须实测该偏移并更新配置；不能用手动 `/api/gimbal/aim` 的角度直接当目标相对云台轴的方位。2026-12-21 起自动跟踪已通过独立桥接接入云台（见§0/§7）。
+- 全球坐标系原点/云台转轴暂约定为雷达中心中点；如果机械云台转轴和该点有偏移，自动跟随桥接使用 `tracking.gimbal_follow.center_x_m/center_y_m`（**2026-12-24机械优化后默认(0,-0.12)**，旧0为历史），必须实测该偏移并更新配置；排除圆`tracking.gimbal_exclusion.center_x_m/center_y_m`必须同步。不能用手动 `/api/gimbal/aim` 的角度直接当目标相对云台轴的方位。2026-12-21 起自动跟踪已通过独立桥接接入云台（见§0/§7、§9）。
 
 ### 2.2 安装步骤
 
@@ -145,7 +145,7 @@ ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
 
 标定完成后应更新本文档同目录的后续实测记录（日期/人员/版本/数据文件路径），不要只把结果口头记住。修改 `config.yaml` 后重启 `bash start.sh` 才生效。
 
-**2026-12-21 自动跟随/融合显示相关参数与检查**：`config.tracking.gimbal_follow.enabled:true, center_x_m:0.0, center_y_m:0.0, rate_hz:20.0, hold_ms:300, max_track_age_s:0.5`；`center_x_m/y_m`是云台转轴相对全局原点的坐标，必须按实际机械轴心标定后更新，否则预测方位有固定偏差。`GET /api/gimbal/follow` 看 state/enabled/reason/last_bearing_deg/commands；`POST /api/gimbal/follow {"enabled":false}`安全暂停并STOP、`{"enabled":true}`恢复；`/api/gimbal/aim`/`stop`手动操作也会暂停自动跟随。融合位置显示需 `used_radars`同时含A/B；若两路投影点相距>350mm不会融合，先按§3查几何/同一目标可见性。已验证：真实MCU对STOP/连续PAN_SET全部ACK status0（约10–12ms、0超时/协议错误），自动跟随active、travel随预测方位变化、暂停后frames_sent冻结、恢复后继续。仍需按本表完成PWM端点/限位/回差/TTL实际计时、几何/速度/相机标定和欠压处理。
+**2026-12-21 自动跟随/融合显示相关参数与检查**：`config.tracking.gimbal_follow.enabled:true, center_x_m:0.0, center_y_m:-0.12`（2026-12-24机械后移后；旧0为历史）, `rate_hz:20.0, hold_ms:300, max_track_age_s:0.5`；`center_x_m/y_m`是云台转轴相对全局原点的坐标，必须按实际机械轴心标定后更新，否则预测方位有固定偏差。`GET /api/gimbal/follow` 看 state/enabled/reason/last_bearing_deg/commands；`POST /api/gimbal/follow {"enabled":false}`安全暂停并STOP、`{"enabled":true}`恢复；`/api/gimbal/aim`/`stop`手动操作也会暂停自动跟随。融合位置显示需 `used_radars`同时含A/B；若两路投影点相距>350mm不会融合，先按§3查几何/同一目标可见性。已验证：真实MCU对STOP/连续PAN_SET全部ACK status0（约10–12ms、0超时/协议错误），自动跟随active、travel随预测方位变化、暂停后frames_sent冻结、恢复后继续。仍需按本表完成PWM端点/限位/回差/TTL实际计时、几何/速度/相机标定和欠压处理。
 
 ## 7. 验收检查表（每一项留记录）
 
@@ -222,3 +222,38 @@ version/date，残差与留出指标一并更新。
 - 自启：deploy/radarsense.service 为 systemd 模板，按文件内注释调整
   User/WorkingDirectory/venv 后 cp 到 /etc/systemd/system/ 并
   systemctl enable --now radarsense；模板不自动安装。
+
+## 10. 云台近距离干扰抑制：机械配套、四层防御与验收（2026-12-24，分支 `fix/gimbal-near-interference-tracking`）
+
+### 10.1 机械背景与软件配套
+
+- 原机械：H65相机装在水平云台，云台轴心全局(0,0)，距每台LD2450约213mm，相对雷达朝向约60.4°，正压±60°扇区边缘/近场强反射。云台/相机转动会把金属/电机/支架及多径变成近距离运动目标；旧位置关联可能把远处真人航迹吸到近处云台观测（track stealing），云台又跟着假目标转，形成正反馈。
+- **机械优化（已给定实测）**：云台/相机轴后移至全局`(0,-0.12)m`，相机抬高约`120mm`，底框`700×500mm`。本仓库不负责机械模型，仅将轴心用于：`tracking.gimbal_follow.center_x_m=0.0, center_y_m=-0.12`（方位指向）与`tracking.gimbal_exclusion.center_x_m=0.0, center_y_m=-0.12`（排除圆圆心）。**两个配置项必须同步；重新量轴心或改机械后同时改并重测**。相机抬高/底框尺寸本身没有进入雷达几何名义值（中心距425mm、yaw±31.25°、±60°扇区）或350mm融合门限；本次也未修改这些名义值/门限。
+- 软件四层防御：①近场/全局低Y/排除圆/扇区边缘预过滤；②云台ACK/指令角速度运动联动、运动期放大排除圆、禁止起始、结束后200ms冷却；③硬位置新息+马氏9.21+径向速度一致性+最大5帧滑行；④单雷达5帧（A+B同帧<350mm互证3帧）连续确认且帧间<0.35m。算法落点/配置完整表/单目标选观测注意见 [docs/tracking.md](./docs/tracking.md) §10；调试日志见 [docs/HARDWARE_DEBUG_LOG.md](./docs/HARDWARE_DEBUG_LOG.md) §6。
+
+### 10.2 现场标定/检查补充项
+
+- [ ] **机械尺寸复测**：记录云台轴全局坐标（应为(0,-0.12)m附近）、相机相对雷达高度约+120mm、底框700×500；量测初值误差写入报告/配置；`gimbal_follow.center_y_m`与`gimbal_exclusion.center_y_m`一致。若只改一项，表现为自动跟随方位有固定偏差或排除圆错位。
+- [ ] **四层阈值初始值**：`near_gate_m=.45,global_near_radius_m=.50,global_min_y_m=.30,edge_angle_deg=55,gimbal_exclusion radius .20/.28,gimbal_motion omega2°/s/300ms/200ms,association max_innovation.35/vmax3/chi9.21/speeddiff1.5/max_coast5,initiation 5/3/.35m/max_tentative6`均为初始工程值，需要按现场多径/噪声/真目标调参并记录依据；不能为“看起来有效”放宽350mm融合门限。
+- [ ] **云台反馈**：`GET /api/gimbal/status`的`motion.omega_deg_s`（由成功PAN_SET ACK的applied_travel差分）、`last_motion_command_age_ms`（实际改变行程的PAN_SET下发时间）持续可用；自动跟随/手动aim时运动期应触发`tracking.defense.last.gimbal_motion.moving=true`，`filter.exclusion_radius_m=0.28`，停止后200ms冷却内`init_allowed=false`，之后恢复。检查 `tracking.defense.totals` `dropped_near_gate/dropped_global_near/dropped_global_min_y/dropped_gimbal_exclusion/low_confidence_edge/init_blocked_observations`。无云台反馈时gate不阻塞（测试/回退），真实部署main已把`GimbalService`传入`TrackingService`。
+
+### 10.3 必须现场完成的验收标准与记录
+
+> 操作前先确认供电/串口/固定支架正常；不要只看单元测试。三项均需记录日期、分支、配置、视频或原始数据。
+
+| 验收项 | 操作 | 通过标准 | 记录方法 |
+|---|---|---|---|
+| 无人，云台连续往返2分钟 | 现场清空人员/移走会活动的反光物；手动或脚本让云台左右连续往返（覆盖转动+停止段）≥120s | 已确认航迹数=0（`latest.initialized=false`且`details.track_count=0`；tentative假候选也不应确认） | 每≥100ms采样`/api/tracking/status`或`/api/status.tracking`，记 `latest.status/initialized/x_m/y_m/track_count/tentative_count`、`defense.totals/last`、`gimbal.motion`、`gimbal_follow.state`；统计任何假track出现次数/时刻/坐标。 |
+| 人在3m处、云台自动跟随 | 一人站/缓动于3m标记，开启自动跟随；观察云台转动段 | 航迹不跳到`hypot(x,y)<0.5m`（无吸航迹）；保持目标接近3m | 记录`tracking.latest.x/y/used_radars/reinitialized`、`gimbal.travel_deg/target_bearing`、`gimbal_follow.state`、`defense`；统计低于0.5m次数/最小距离并保存相机画面/录屏。 |
+| 人从5m走到1m | 一人沿直线从约5m走到约1m（如1m/s），云台跟随 | 过程 `status=tracking` 连续，无lost/不合理新track_id；位置沿人移动，不向0.5m内云台点跳；到1m仍initialized且 `hypot>0.8m`，近距离门不误杀 | 每100ms记`track_id/status/missed_frames/reinitialized/x/y/used_radars`与现场视频时间轴；失败记录首个丢轨/重捕/跳变步骤和当时`gimbal.motion/defense`；原始frames用“开始记录”导出。 |
+| A/B投影差 | 同一真目标在交叠区静止/缓动 | 记录`/api/radar/latest`的A/B全局点差，统计中位/95分位及超350mm次数；>350mm先标定安装，不许调大融合门限 | 记录A/B各自global_x/y、`used_radars/used_measurements`与时间戳；只满足≤350mm才声称A+B融合。 |
+
+### 10.4 已知局限
+
+- 多径鬼影可能出现在远处（>0.5m/排除圆外），第1层不必然滤掉；第3/4层降发送/确认但不能保证识别所有远处鬼影，需现场查反射/遮挡，不能宣称已根除。
+- 扇区边缘 `|angle|>55°` 降权会延迟侧方真目标起始；确认5/3帧、运动期起始禁止及200ms恢复延迟会增加新目标可见延迟（10Hz约0.4–0.5s单雷达/0.2–0.3s双雷达）并可能在快速进出时重置tentative；不可在没有安全权衡时取消。
+- 初始阈值未经现场统计标定；机械后移/相机抬高是已知优化，若再改需同步两处中心并重测验收。之前P0欠压/重启、USB断线、A/B投影标定等硬件问题可能仍影响验收，见调试日志；软件防御不修复供电/机械接触问题。
+
+### 10.5 变更记录
+
+- **2026-12-24，分支 `fix/gimbal-near-interference-tracking`**：实现云台近距离干扰四层防御并同步机械轴心`(0,-0.12)`到跟随/排除圆；新增完整配置注释、`Observation`局部字段、ACK运动反馈、`tracking.defense`诊断和`tests/test_near_defense.py`18项；总86项测试通过。改动仅在修复分支，未合并。实机三项验收见§10.3，待现场执行；启动烟测仅证明进程/接口/预过滤在真实硬件接线状态可运行，不代表吸航迹问题已在现场验证解决。

@@ -13,7 +13,8 @@ class TrackingLiveSnapshotTests(unittest.TestCase):
             "B": {"x_m": 0.2010869883, "y_m": 0.0250580612},
         }}
         cfg = {"enabled": True, "algorithm": "B", "rate_hz": 50, "poll_hz": 200,
-               "max_frame_age_s": 2.0}
+               "max_frame_age_s": 2.0,
+               "initiation": {"confirm_frames": 1, "confirm_frames_dual": 1}}
         svc = TrackingService(cfg, model, radars)
         svc.start()
         try:
