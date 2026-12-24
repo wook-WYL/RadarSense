@@ -249,7 +249,7 @@ version/date，残差与留出指标一并更新。
 - **已改的数值稳健性**：`robust_median` 先找0.35m邻域最密簇再取簇内中位（避免操作者+鬼影两簇之间取平均）；`min_samples`要求主簇 inlier 数而非全部原始点；LM每步裁剪到与geometry一致的物理边界；新增列归一化Jacobian条件数与 yaw/位置/scale/bias/残差合理性警告并在结果页显示。重叠真值时间窗由工具 `load_points` 拒绝；Web保存点接口本身尚未提前拒绝，但计算会失败。
 - **未改的高风险项**：`/api/calibration/apply` 仍接收客户端完整 report 并信任其中 `acceptance.accepted`/指标（虽限制参数范围），可信网络内可伪造。建议后续服务端保存 `/run` 报告、用不可猜 report_id 应用并服务端重算验收；当前向导不是安全边界，需可信局域网/token。另 `range_scale/range_bias` 为经验线性模型，需多点多距离验证；条件数差/警告时应补点而非写入。
 - **界面优化**：重做步骤条/卡片/当前几何/检查清单/网格地图/会话栏/指标卡/结果警告/响应式表格；未满足条件步骤禁用；开始录制锁定点位计划；至少8完成点才可计算；报告与录制状态持久化；刷新恢复倒计时；取消当前点/提前完成；重置会先停服务端录制；结果展示绝对/A-B误差、限值、条件数/警告、备份重启，未过严格验收需二次确认。
-- 测试：全量 `python -m unittest discover -s tests -v` → **102 tests OK**；`npm run check`/`npm run build`通过；新前端资源 `index-JDuMF8PY.js`/`index-Cq7tNif1.css`/`Calibration-bRchNPzc.js`。工作区原 `gimbal.direction: -1` 未改动/未纳入代码提交。实机标定流程/刷新恢复/真实数据拟合仍需现场验证，不能以单测替代。
+- 测试：全量 `python -m unittest discover -s tests -v` → **102 tests OK**；`npm run check`/`npm run build`通过；新前端资源 `index-BCjDeA8Z.js`/`index-DTni2K_b.css`/`Calibration-B3jWbsBk.js`。工作区原 `gimbal.direction: -1` 未改动/未纳入代码提交。实机标定流程/刷新恢复/真实数据拟合仍需现场验证，不能以单测替代。
 
 ## 10. 云台近距离干扰抑制：机械配套、四层防御与验收（2026-12-24，分支 `fix/gimbal-near-interference-tracking`）
 

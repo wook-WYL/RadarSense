@@ -966,12 +966,25 @@ aside a {
 
 /* Guided calibration wizard */
 .calibration {
-  overflow-y: auto;
-  padding: 0.4rem clamp(0.5rem, 2vw, 2rem) 2.4rem;
+  /* The page itself is fixed to the viewport; only the active card/list scrolls.
+     Override the generic main{display:grid;flex:1} and section{overflow:hidden}
+     rules that otherwise let tall calibration lists clip without a scrollbar. */
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0.4rem clamp(0.5rem, 2vw, 2rem) 0.8rem;
   max-width: 86rem;
   margin: 0 auto;
   width: 100%;
   color: #1f2b27;
+}
+.calibration > .cal-hero,
+.calibration > .cal-steps,
+.calibration > .cal-message {
+  flex-shrink: 0;
 }
 .cal-hero {
   display: flex;
@@ -1052,7 +1065,29 @@ aside a {
   line-height: 1.45;
 }
 .cal-success { background: #e8f6ee; border-color: #acd8c0; color: #1b5c3d; }
-.cal-card { background: #fff; border: 1px solid #dde2df; border-radius: 0.8rem; padding: 1rem 1.1rem; box-shadow: 0 2px 8px #18382a0a; }
+.cal-card {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  background: #fff;
+  border: 1px solid #dde2df;
+  border-radius: 0.8rem;
+  padding: 1rem 1.1rem 0.8rem;
+  box-shadow: 0 2px 8px #18382a0a;
+}
+.cal-card > .cal-actions {
+  position: sticky;
+  bottom: -0.8rem;
+  z-index: 3;
+  margin-top: 0.55rem;
+  padding: 0.55rem 0 0.65rem;
+  background: linear-gradient(to bottom, #ffffffd9 0%, #fff 35%);
+  border-top: 1px solid #edf0ee;
+}
+
 .cal-card-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.35rem; }
 .cal-card-head h2 { margin: 0; font-size: 1.16rem; }
 .cal-chip { margin-left: auto; padding: 0.18rem 0.55rem; border-radius: 999px; background: #eff3f1; color: #52605a; font-size: 0.76rem; font-weight: 650; white-space: nowrap; }
@@ -1082,7 +1117,7 @@ aside a {
 .cal-card button.ghost:hover:not(:disabled) { background: #f0f3f1; }
 .cal-card button.danger-ghost { color: #9d4936; }
 .cal-card button.primary.danger { background: #9f3a26; border-color: #9f3a26; }
-.cal-plan { display: grid; grid-template-columns: minmax(16rem, 0.8fr) minmax(20rem, 1.2fr); gap: 1rem; align-items: start; }
+.cal-plan { display: grid; grid-template-columns: minmax(16rem, 0.8fr) minmax(20rem, 1.2fr); gap: 1rem; align-items: start; min-height: 0; }
 .cal-map-wrap { min-width: 0; }
 .cal-map { display: block; width: 100%; max-height: 32rem; height: auto; transform: scaleY(-1); border: 1px solid #dfe5e2; border-radius: 0.65rem; background: #fbfcfb; }
 .cal-map text { transform: scaleY(-1); transform-box: fill-box; transform-origin: center; }
@@ -1100,7 +1135,23 @@ aside a {
 .cal-map-legend { display: flex; flex-wrap: wrap; gap: 0.7rem; font-size: 0.76rem; color: #5e6b65; padding-top: 0.45rem; }
 .cal-map-legend i { display: inline-block; width: 0.58rem; height: 0.58rem; border-radius: 50%; margin-right: 0.25rem; background: #c29420; }
 .cal-map-legend i.done { background: #1d8a62; }.cal-map-legend i.skipped { background: #9ca7a2; }.cal-map-legend i.collecting { background: #c44530; }
-.cal-table-wrap { overflow: auto; max-width: 100%; border: 1px solid #e2e7e4; border-radius: 0.55rem; }
+.cal-table-wrap {
+  overflow: auto;
+  max-width: 100%;
+  max-height: min(52vh, 31rem);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  border: 1px solid #e2e7e4;
+  border-radius: 0.55rem;
+}
+/* Sticky table header while the point/result table has its own scrollbar. */
+.cal-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  box-shadow: 0 1px 0 #d9e1dc;
+}
+
 .cal-table { border-collapse: collapse; width: 100%; font-size: 0.83rem; }
 .cal-table th { background: #f2f5f3; color: #4e5d56; font-size: 0.75rem; font-weight: 650; white-space: nowrap; }
 .cal-table th, .cal-table td { padding: 0.38rem 0.52rem; text-align: left; white-space: nowrap; }
@@ -1108,6 +1159,7 @@ aside a {
 .cal-table tbody tr:hover { background: #fafcfb; }
 .cal-table input { width: 5.4em; height: 2em; padding: 0 0.4em; border-radius: 0.35rem; font-size: 0.82rem; }
 .cal-plan-table tbody tr:nth-child(even) { background: #fbfcfb; }
+.cal-plan-table tbody tr.current { background: #fff8e8; box-shadow: inset 3px 0 0 #d3a13d; }
 .cal-status { display: inline-block; padding: 0.12rem 0.45rem; border-radius: 999px; background: #f0f2f1; color: #65716c; font-size: 0.73rem; font-weight: 650; }
 .cal-status.done { background: #e1f4eb; color: #176d4e; }
 .cal-status.collecting { background: #fde8e3; color: #a73524; }
@@ -1120,7 +1172,38 @@ aside a {
 .cal-duration-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.55rem 0; }
 .cal-duration-row label { gap: 0.35rem; font-weight: 550; }
 .cal-duration-row input { width: 5.4em; height: 2.15em; }
-.cal-collect { list-style: none; padding: 0; margin: 0.7rem 0 0; display: grid; gap: 0.35rem; }
+.cal-collect {
+  list-style: none;
+  padding: 0 0.3rem 0 0;
+  margin: 0.7rem 0 0;
+  display: grid;
+  gap: 0.35rem;
+  align-content: start;
+  max-height: min(48vh, 31rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scroll-padding: 0.4rem;
+}
+.cal-collect::-webkit-scrollbar,
+.cal-table-wrap::-webkit-scrollbar,
+.cal-card::-webkit-scrollbar {
+  width: 0.55rem;
+  height: 0.55rem;
+}
+.cal-collect::-webkit-scrollbar-thumb,
+.cal-table-wrap::-webkit-scrollbar-thumb,
+.cal-card::-webkit-scrollbar-thumb {
+  background: #c5d0ca;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.cal-collect::-webkit-scrollbar-thumb:hover,
+.cal-table-wrap::-webkit-scrollbar-thumb:hover {
+  background: #98aaa1;
+  background-clip: padding-box;
+}
 .cal-collect li { margin: 0; padding: 0.45rem 0.55rem; display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; border: 1px solid #e7ebe8; border-radius: 0.5rem; background: #fcfdfc; }
 .cal-collect li[aria-current="true"] { border-color: #d7b56d; background: #fffaf0; font-weight: 650; }
 .cal-collect li.collecting { border-color: #e2a79b; background: #fff6f3; }
@@ -1146,6 +1229,8 @@ aside a {
 .cal-result-table th:first-child, .cal-result-table td:first-child { text-align: left; }
 @media (max-width: 1000px) {
   .cal-plan { grid-template-columns: 1fr; }
+  .cal-table-wrap { max-height: min(42vh, 24rem); }
+  .cal-collect { max-height: min(40vh, 24rem); }
   .cal-map { max-height: 28rem; width: min(100%, 30rem); margin: 0 auto; }
   .cal-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cal-hero { align-items: flex-start; flex-direction: column; }

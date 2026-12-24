@@ -87,6 +87,7 @@ export default function Calibration() {
       ? state.points.findIndex((p) => p.state === "collecting") : null);
   const [elapsed, setElapsed] = useState(0);
   const timer = useRef(0);
+  const collectListRef = useRef<HTMLOListElement>(null);
 
   useEffect(() => {
     localStorage.setItem(STORE_KEY, JSON.stringify(state));
@@ -97,6 +98,13 @@ export default function Calibration() {
     const t = window.setInterval(load, 2000);
     return () => clearInterval(t);
   }, []);
+  // Keep the active/current collection row visible inside the independently
+  // scrolling list (wheel/touch scrolling still works normally).
+  useEffect(() => {
+    const el = collectListRef.current?.querySelector('li[aria-current="true"]');
+    if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [state.current, collecting, state.step]);
+
   // Restore point windows from the recording folder after local storage loss.
   useEffect(() => {
     const sid = stateRef.current.sessionId;
@@ -383,7 +391,7 @@ export default function Calibration() {
                 <thead><tr><th>点号</th><th>X (m)</th><th>Y (m)</th><th>状态</th><th /></tr></thead>
                 <tbody>
                   {state.points.map((p, i) => (
-                    <tr key={p.point_id}>
+                    <tr key={p.point_id} className={i === state.current ? "current" : undefined}>
                       <td><b>{p.point_id}</b></td>
                       {(["x_m", "y_m"] as const).map((key) => (
                         <td key={key}>
@@ -451,7 +459,7 @@ export default function Calibration() {
               })}>停止录制</button>
             <button className="danger-ghost" disabled={busy} onClick={() => void resetWizard()}>重新开始向导</button>
           </div>
-          <ol className="cal-collect">
+          <ol className="cal-collect" ref={collectListRef} tabIndex={0} aria-label="真值点采集列表，可滚动">
             {state.points.map((p, i) => (
               <li key={p.point_id} className={p.state ?? "pending"} aria-current={i === state.current}>
                 <span className="cal-collect-id">{p.point_id}</span>

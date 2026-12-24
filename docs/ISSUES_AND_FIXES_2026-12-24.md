@@ -286,3 +286,5 @@
 - `tests/test_calibration.py` 扩展合成报告检查；新增 `tests/test_calibration_audit.py`（双簇中位不落空区、重叠窗口拒绝、主簇 inlier 门槛、LM物理边界）。全量 **102 tests OK**（2.3s）；`npm run check`、`npm run build`通过。
 - 文档：`docs/DEPLOYMENT_AND_CALIBRATION.md` §9.6/9.7更新界面/审查；README/DEVELOPMENT如追加见对应分支增量。
 - 未提交的工作区原改动 `gimbal.direction: -1` 保持原样（用户现场标定值，不属于本次 UI/算法代码改动）。
+
+- **晚间追加（列表滚动修复）**：标定页整体改为 `main.calibration{display:flex;flex-direction:column;min-height:0;overflow:hidden}`，活动 `.cal-card{flex:1;min-height:0;overflow-y:auto}`（覆盖全局 `section{overflow:hidden}` 裁切）；`.cal-table-wrap{overflow:auto;max-height:min(52vh,31rem)}` + 粘滞 `thead th`，`.cal-collect{overflow-y:auto;max-height:min(48vh,31rem)}`，窄屏用更小高度；当前/采集中列表项 `scrollIntoView` 自动可见；全局底部操作栏在卡片内粘滞。修复真值点规划表与逐点采集列表在桌面/窄屏无法滚动查看。前端重建资源 `index-BCjDeA8Z.js`/`index-DTni2K_b.css`/`Calibration-B3jWbsBk.js`；`npm run check`/`build`通过，102 tests OK。
