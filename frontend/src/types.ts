@@ -149,12 +149,25 @@ export type Player = {
   repeat: (b: boolean) => void;
 };
 export type Pose = { x_m: number; y_m: number; yaw_deg: number };
+export type CalibrationParams = Record<
+  "tx_m" | "ty_m" | "yaw_deg" | "range_scale" | "range_bias_m" |
+  "sigma_range_m" | "sigma_angle_deg",
+  number
+>;
 export type Model = {
   enabled: true;
   radars: Record<ID, Pose>;
   center_distance_m: number;
   range_m: number;
   half_angle_deg: number;
+  calibration?: {
+    enabled: boolean;
+    version?: string | null;
+    date?: string | null;
+    radars?: Partial<Record<ID, CalibrationParams>>;
+    residual_rms_m?: number | null;
+    holdout_ab_median_m?: number | null;
+  };
 };
 export type Geometry = Model | { enabled: false };
 export type CalibrationPoint = {
@@ -167,12 +180,16 @@ export type CalibrationPoint = {
 };
 export type CalibrationReport = {
   session_id?: string;
+  report_id?: string;
   points?: number;
   residual_rms_m?: number | null;
   holdout_points?: number;
+  holdout_ab_points?: number;
   holdout_error_median_m?: number | null;
+  holdout_error_p90_m?: number | null;
   holdout_ab_median_m?: number | null;
   holdout_ab_p90_m?: number | null;
+  warnings?: string[];
   radars: Record<
     ID,
     {
@@ -180,8 +197,12 @@ export type CalibrationReport = {
       sigma_range_m: number;
       sigma_angle_deg: number;
       points_used: number;
+      samples_min?: number;
+      samples_median?: number;
       residual_rms_m: number;
       residual_max_m: number;
+      condition_number?: number | null;
+      warnings?: string[];
     }
   >;
   acceptance?: {
@@ -189,5 +210,10 @@ export type CalibrationReport = {
     median_limit_m: number;
     p90_limit_m: number;
     note: string;
+    truth_median_limit_m?: number;
+    truth_p90_limit_m?: number;
+    holdout_ab_points?: number;
+    checks?: Record<string, boolean>;
+    failed?: string[];
   };
 };
