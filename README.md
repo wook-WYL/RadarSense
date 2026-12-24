@@ -155,3 +155,18 @@ yaw_b_deg: 0.0
 
 - 详细文档：[云台串口与自动识别](./docs/gimbal_serial.md) · [可插拔跟踪 B/D 与切换/注册](./docs/tracking.md) · [雷达/摄像头/云台实物部署与标定操作](./docs/DEPLOYMENT_AND_CALIBRATION.md) · [跟踪方案对比评估](./RADARSENSE_TRACKING_SCHEME_ANALYSIS.md) · [阶段一接管评估历史快照](./RADARSENSE_PROJECT_ASSESSMENT.md) · [硬件在环调试日志](./docs/HARDWARE_DEBUG_LOG.md)。
 - 当前仍未完成：PWM/限位/TTL等完整实物标定、几何/速度实际标定、多目标关联/去重、自动报警、自动抓拍准确率；前端“自动联动”开关和“目标 单目标/多目标”下拉已接线（实时模式）；`alarm` 仍为 disabled 占位；`/api/geometry` 的 range/FOV 6m/±60°仍是名义显示。**树莓派欠压/重启和舵机独立供电必须先按部署文档/调试日志处理；默认单目标已实现但持续鬼影与A/B几何不一致仍未闭环。**所有参数改动/实物验证请记录到部署标定文档，不要以名义值当实测。
+
+
+## 2026-12-24 增量：几何标定与加固（分支 feat/geometry-calibration-and-hardening）
+
+`main` 已由 `feature/raspberry-pi-integration` 创建为基线。本分支新增：
+每雷达外参标定配置（`geometry.calibration`，默认关闭，启用后标定位姿与
+距离修正生效）、协方差加权融合与马氏配对门限、帧到达时间戳与解析
+合理性校验、可选 `RADARSENSE_TOKEN` 接口认证（前端暂不支持 token，
+启用前看文档）、systemd 自启模板（`deploy/radarsense.service`，不自动
+安装）、离线标定工具 `tools/calibrate_geometry.py`。问题、证据、解决
+方式与未解决项逐条记录在
+[docs/ISSUES_AND_FIXES_2026-12-24.md](./docs/ISSUES_AND_FIXES_2026-12-24.md)，
+标定操作流程见
+[docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md) §9。
+本分支未运行测试/未实机验证，合并前按问题记录中的验证清单执行。

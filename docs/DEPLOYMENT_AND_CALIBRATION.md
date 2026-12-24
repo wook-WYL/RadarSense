@@ -173,3 +173,52 @@ ls -l /dev/v4l/by-id/ /dev/v4l/by-path/ /dev/video*
 - [ ] **多目标模式验收（可选实验）**：两个相距>350mm且朝不同方向移动的目标，在multi下`latest.tracks`各自稳定track_id、位置/速度；检查交叉/遮挡/近距时的限制并记录；验收后切回single；不要把multi作为默认自动舵机验收。
 - [ ] **AB抖动现场验收**：同目标真实A+B且`used_radars=['A','B']`，记录 `last_raw_bearing_deg/last_bearing_deg/travel_deg/frames_sent` 一段静止与匀速移动，比较平滑前后方位变化/舵机小幅反向量；若仍抖按日志调 `measurement_std_m/process_accel_std_m_s2/smoothing_alpha` 并记录依据，不预设已清零。
 - [ ] **供电与几何仍优先**：`vcgencmd get_throttled`历史0x50000、dmesg曾多次Undervoltage/多次重启；A/B同目标投影差约1.55m（某次双侧各1目标样本）未排查，先完成P0/P4再评价融合准确性与抖动。
+
+
+## 9. 几何标定工具流程（2026-12-24 新增，分支 feat/geometry-calibration-and-hardening）
+
+> 背景与问题记录见 [ISSUES_AND_FIXES_2026-12-24.md](./ISSUES_AND_FIXES_2026-12-24.md)。
+> 本节只讲操作流程；供电欠压未解决、固定架未就位前不要正式标定。
+
+### 9.1 标定前粗查（先排除粗大错误）
+1. yaw 符号：A（左）+31.25° 朝内、B（右）-31.25°，与配置/代码旋转方向一致。
+2. 局部坐标手性：人站雷达正前方偏左/偏右，局部 x 符号右正左负。
+3. A/B 未接反：逐个遮挡/断开确认软件 A/B 与物理左右一致（固定 by-path）。
+4. 原点定义统一：配置中心为封装中心，投影原点为前端面（front_center）。
+
+### 9.2 真值点采集
+1. 以固定架原点十字线为全局原点、+Y 向前，地面贴网格标记，卷尺/激光
+   实测每点坐标（不要步测）。建议 12–16 点：y=1/2/3/4 m ×
+   x=-1.5/-0.5/0.5/1.5 m 的可行子集，覆盖重叠区与各自扇区，点位不共线。
+2. 云台静止并避开雷达扇区；开启录制（POST /api/recording/start），
+   每点人站定小幅晃动 ≥30 s，记录每点起止墙钟时间（纳秒）。
+3. 停止录制，取 data/sessions/<id>/frames.jsonl；真值表写成 CSV：
+   `point_id,x_m,y_m,start_ns,end_ns`。
+
+### 9.3 离线拟合与写回
+```bash
+python tools/calibrate_geometry.py data/sessions/<id>/frames.jsonl points.csv \
+    --version 2026-12-25-v1 --date 2026-12-25 --output calibration.yaml
+```
+工具对每点每雷达取鲁棒中位数，拟合每台 5 参数（tx/ty/yaw/range_scale/
+range_bias，角度零偏并入 yaw），每 4 点留一做留出验证，输出残差报告与
+可粘贴到 config.yaml `geometry:` 下的 calibration 段。验收参考：拟合
+残差 RMS <8 cm，留出点 A/B 投影差中位数 <15 cm（3 m 内）；不达标先查
+粗查四项与点位坐标，不要放大融合半径掩盖。
+
+把输出段替换 config.yaml 中旧 calibration 段（enabled: true），重启后端，
+核对 GET /api/geometry 的 calibration 版本与 radars 位姿，再做重叠区
+S 形行走验收：A/B 投影差、used_radars 是否稳定 A+B、航迹不分裂不跳变。
+
+### 9.4 失效条件
+雷达/固定架任何机械变动（拆装、挪动、角度调整）后标定作废：先把
+calibration.enabled 改回 false 恢复名义几何，重新采集拟合并 bump
+version/date，残差与留出指标一并更新。
+
+### 9.5 可选 token 与开机自启
+- token：设置环境变量 RADARSENSE_TOKEN 后 /api/*（/api/health 除外）与
+  /ws/* 需 Bearer 头或 ?token=；前端暂不支持 token，启用后网页 UI
+  无法加载数据，启用前确认使用方式。未设置时行为与旧版一致。
+- 自启：deploy/radarsense.service 为 systemd 模板，按文件内注释调整
+  User/WorkingDirectory/venv 后 cp 到 /etc/systemd/system/ 并
+  systemctl enable --now radarsense；模板不自动安装。
