@@ -11,6 +11,7 @@ import math
 import os
 import time
 import threading
+from collections import deque
 
 import serial
 
@@ -195,6 +196,13 @@ class GimbalService(threading.Thread):
         self._last_ack = None
         self._last_frame = None
         self._last_disconnect_reason = None
+        # ACK-derived motion feedback for tracking layer 2 (anti gimbal-near
+        # interference).  Each successful PAN_SET ACK appends (monotonic, applied
+        # travel deg); a significant travel delta also timestamps the movement
+        # command so the tracker can blank initiation after commands.
+        self._motion_samples = deque(maxlen=16)
+        self._last_motion_command_ns = None
+        self._applied_travel_deg = self.cfg.initial_travel_deg
 
     # ---------------------------- public API ----------------------------
     def status(self) -> dict:
@@ -229,7 +237,42 @@ class GimbalService(threading.Thread):
                 "serial_open_trace": list(self._open_trace),
                 "handshake_warning": self._handshake_warning,
                 "last_disconnect_reason": self._last_disconnect_reason,
+                "motion": self._motion_snapshot_locked(now, time.time_ns()),
             }
+
+    def _motion_snapshot_locked(self, now_mono: float, now_ns: int | None) -> dict:
+        samples = list(self._motion_samples)
+        omega = 0.0
+        if len(samples) >= 2:
+            t1, a1 = samples[-1]
+            t0, a0 = samples[-2]
+            dt = t1 - t0
+            if dt > 1e-4:
+                omega = abs(a1 - a0) / dt
+            # Old samples no longer describe present angular speed.  While a
+            # stationary target lease keeps re-sending PAN_SET, the ACK samples
+            # still arrive with ~zero delta and naturally yield omega≈0.
+            stale_after = max(0.30, 2.5 / max(float(self.cfg.control_hz), 1.0))
+            if now_mono - t1 > stale_after:
+                omega = 0.0
+        stamp_ns = int(now_ns) if isinstance(now_ns, int) and not isinstance(now_ns, bool) else time.time_ns()
+        age_ms = None
+        if self._last_motion_command_ns is not None:
+            age_ms = max(0.0, (stamp_ns - self._last_motion_command_ns) / 1e6)
+        last_sample_age = (now_mono - samples[-1][0]) if samples else None
+        return {
+            "omega_deg_s": round(float(omega), 4),
+            "last_motion_command_age_ms": (round(age_ms, 2) if age_ms is not None else None),
+            "last_motion_command_ns": self._last_motion_command_ns,
+            "last_applied_travel_deg": round(float(self._applied_travel_deg), 4),
+            "last_sample_age_s": (round(last_sample_age, 4) if last_sample_age is not None else None),
+            "sample_count": len(samples),
+        }
+
+    def motion_snapshot(self, now_ns: int | None = None) -> dict:
+        """Raw ACK/command motion state for TrackingService layer 2."""
+        with self._lock:
+            return self._motion_snapshot_locked(time.monotonic(), now_ns)
 
     def detect_ports(self) -> dict:
         result = serial_detect.discover_serial_ports(self.radar_ports, self.cfg.port_hints)
@@ -325,6 +368,9 @@ class GimbalService(threading.Thread):
             self._ctrl = initial_controller(self.cfg)
             self._open_trace = list(transport.open_trace)
             self._handshake_warning = transport.handshake_warning
+            self._motion_samples.clear()
+            self._last_motion_command_ns = None
+            self._applied_travel_deg = self.cfg.initial_travel_deg
         return True
 
     def _drop_transport(self, message: str, state: str = "disconnected") -> None:
@@ -341,6 +387,9 @@ class GimbalService(threading.Thread):
             self._error = message
             self._last_disconnect_reason = message
             self._parser = FrameStreamParser()
+            self._motion_samples.clear()
+            self._last_motion_command_ns = None
+            self._applied_travel_deg = self.cfg.initial_travel_deg
 
     # ----------------------------- IO helpers -----------------------------
     def _record_command(self, frame: bytes, cmd: dict | None, kind: str) -> None:
@@ -444,9 +493,26 @@ class GimbalService(threading.Thread):
             self._set_error(f"invalid gimbal command: {exc}")
             return
         detail = dict(cmd, angle_cdeg=angle_cdeg)
+        sent_ns = time.time_ns()
+        with self._lock:
+            previous_applied = float(self._applied_travel_deg)
+        if abs(float(cmd["servo_travel_deg"]) - previous_applied) > 0.01:
+            # Timestamp the *sent movement command* as well as ACK-derived
+            # velocity: layer 2 blanks initiation for 300 ms after it even if
+            # the ACK is delayed/lost.
+            with self._lock:
+                self._last_motion_command_ns = sent_ns
         self._exchange(frame, {"angle_cdeg": angle_cdeg, "travel_deg": cmd["servo_travel_deg"],
                                "pwm_us": cmd["pwm_us"], "saturated": cmd["saturated"],
                                "rate_limited": cmd["rate_limited"]}, CMD_PAN_SET, angle_cdeg, "pan")
+        with self._lock:
+            ack = dict(self._last_ack) if self._last_ack else None
+            if (ack and ack.get("ok") and ack.get("acked_type") == CMD_PAN_SET
+                    and ack.get("seq") == cmd.get("sequence")
+                    and ack.get("applied_travel_deg") is not None):
+                applied = float(ack["applied_travel_deg"])
+                self._motion_samples.append((time.monotonic(), applied))
+                self._applied_travel_deg = applied
 
     def _send_stop(self) -> None:
         if self._transport is None:

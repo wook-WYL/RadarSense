@@ -36,7 +36,10 @@ def _number(value, low, high, name):
 class GimbalFollowConfig:
     enabled: bool = False
     center_x_m: float = 0.0
-    center_y_m: float = 0.0
+    # Mechanical optimization moved the pan axis behind the radar line to
+    # (0,-0.12)m; override after actual measurement (same value as
+    # tracking.gimbal_exclusion.center_y_m).
+    center_y_m: float = -0.12
     rate_hz: float = 20.0
     hold_ms: int = 300
     max_track_age_s: float = 0.5

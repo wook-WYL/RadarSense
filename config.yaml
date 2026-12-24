@@ -86,6 +86,32 @@ tracking:
   # missed frames instead of coasting at the old B1/A slot for the full 1 s timeout.
   prefer_dual_radar: true
   reacquire_after_missed_frames: 3
+  # --- Four-layer anti gimbal-near-interference defense (see docs/tracking.md section 9) ---
+  # Layer 1 pre-filter before any fusion/association (all lengths metres).
+  near_gate_m: 0.45                 # drop radar-local range below this; larger removes more near clutter but can kill a real close person
+  global_near_radius_m: 0.50       # drop projected targets within this radius of global origin; larger is stricter near-field rejection
+  global_min_y_m: 0.30              # drop targets below this global Y plane (behind gimbal/radar plane); raise to be stricter
+  edge_angle_deg: 55.0              # |local angle| above this marks low-confidence: can update an existing track, cannot start a new one
+  gimbal_exclusion:
+    center_x_m: 0.0                 # gimbal pan-axis X used for the exclusion circle; keep synced with gimbal_follow.center_x_m
+    center_y_m: -0.12               # mechanically optimized pan axis behind radar plane; update after physical measurement
+    radius_m: 0.20                  # exclusion radius when gimbal is still; larger drops more camera/gimbal clutter, may hide near real target
+    radius_moving_m: 0.28           # enlarged exclusion radius while the gimbal is moving; larger protects more from rotating echoes
+  gimbal_motion:
+    omega_threshold_deg_s: 2.0      # |ACK-derived gimbal angular speed| above this counts as moving; lower = more blanking
+    blanking_after_cmd_ms: 300.0    # a movement command younger than this also counts as moving; larger = more conservative initiation
+    init_resume_delay_ms: 200.0     # after motion ends wait this long before allowing new-track hits again; larger delays recovery
+  association:
+    max_innovation_m: 0.35         # minimum hard cap observation-to-prediction distance; larger permits more jump but increases stealing risk
+    v_max_m_s: 3.0                  # speed term in max(max_innovation_m, v_max*dt + 3*sigma); larger accepts faster true motion
+    mahalanobis_gate: 9.21          # 2-DOF chi-square gate; lower rejects more outliers, higher allows looser covariance association
+    radial_speed_diff_max_m_s: 1.5  # reject when |measured-predicted radial speed| exceeds this AND position innovation > 0.2 m
+    max_coast_frames: 5             # remove track after more than this many consecutive missed frames; larger survives longer occlusion
+  initiation:
+    confirm_frames: 5               # consecutive qualified hits required to create a new track from one radar
+    confirm_frames_dual: 3          # shorter requirement when a same-frame A+B pair within fusion_radius confirms the candidate
+    max_step_m: 0.35                # consecutive tentative positions must move less than this; larger tolerates faster motion but weakens confirmation
+    max_tentative: 6                # bound on unconfirmed candidate tracks; larger uses more CPU/allows more simultaneous births
   # Primary target selection: with no manual click, choose maximum recent motion amplitude.
   # A manual click locks to the nearest candidate; after grace_frames missed it falls back
   # to the nearest actively tracked neighbour. Can be changed at runtime via /api/tracking/select.
@@ -97,8 +123,10 @@ tracking:
   # Manual /api/gimbal/aim or /api/gimbal/stop pauses auto-follow; POST /api/gimbal/follow re-enables.
   gimbal_follow:
     enabled: true
+    # Pan axis follows the mechanically optimized geometry; keep these synced
+    # with tracking.gimbal_exclusion.center_x_m/center_y_m after remeasurement.
     center_x_m: 0.0
-    center_y_m: 0.0
+    center_y_m: -0.12
     rate_hz: 20.0
     hold_ms: 300
     max_track_age_s: 0.5

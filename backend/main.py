@@ -61,7 +61,7 @@ def create_app(cfg):
             gimbal = GimbalService(cfg.get("gimbal"), [c["port"] for c in cfg["radars"]])
             if gimbal.cfg.enabled:
                 started.append(gimbal)
-            tracking = TrackingService(cfg.get("tracking"), model, radars)
+            tracking = TrackingService(cfg.get("tracking"), model, radars, gimbal=gimbal)
             if tracking.runnable:
                 started.append(tracking)
             gimbal_follow = GimbalFollowBridge((cfg.get("tracking") or {}).get("gimbal_follow"), tracking, gimbal)

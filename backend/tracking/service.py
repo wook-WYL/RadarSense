@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .base import TrackerAlgorithm, TrackerAlgorithmError
+from .defense import GimbalMotionGate, ObservationFilter, TrackingDefenseConfig
 from .models import Observation, TrackResult
 from .multi import MultiTargetTracker, SingleTargetTracker
 from .registry import AlgorithmRegistry, default_registry
@@ -68,13 +69,21 @@ class TrackingServiceConfig:
 
 class TrackingService(threading.Thread):
     def __init__(self, raw_cfg: Mapping | None, model: Mapping | None,
-                 radars: Mapping[str, Any], registry: AlgorithmRegistry | None = None):
+                 radars: Mapping[str, Any], registry: AlgorithmRegistry | None = None,
+                 gimbal=None):
         super().__init__(name="tracking", daemon=True)
         self.raw_cfg = dict(raw_cfg or {})
         self.cfg = TrackingServiceConfig.from_mapping(self.raw_cfg)
         self.model = dict(model or {})
         self.radars = dict(radars or {})
         self.registry = registry or default_registry()
+        self.gimbal = gimbal
+        self.defense_cfg = TrackingDefenseConfig.from_mapping(self.raw_cfg)
+        self._observation_filter = ObservationFilter(self.defense_cfg.near_field,
+                                                         self.defense_cfg.gimbal_exclusion)
+        self._motion_gate = GimbalMotionGate(self.defense_cfg.gimbal_motion)
+        self._defense_status: dict = {}
+        self._defense_totals: dict[str, int] = {}
         self.stop_event = threading.Event()
         self._lock = threading.RLock()
         self.enabled = self.cfg.enabled
@@ -145,6 +154,7 @@ class TrackingService(threading.Thread):
                                       if self._last_step_ns is not None else None),
                 "effective_engine": (latest or {}).get("details", {}).get("engine"),
                 "target_selection": self._selection_status(),
+                "defense": self._defense_view_locked(),
                 "latest": latest,
             }
             cfg = getattr(self._algorithm, "cfg", None)
@@ -249,8 +259,16 @@ class TrackingService(threading.Thread):
                 "steps": self._steps, "observations": self._observations,
                 "fallback_steps": self._fallback_steps, "last_error": self._last_error,
                 "target_selection": self._selection_status(),
+                "defense": self._defense_view_locked(),
                 "latest": latest,
             }
+
+    def _defense_view_locked(self) -> dict:
+        return {
+            "totals": dict(self._defense_totals),
+            "last": dict(self._defense_status),
+            "config": self.defense_cfg.to_dict(),
+        }
 
     # ----------------------------- thread body -----------------------------
     def run(self) -> None:
@@ -266,9 +284,22 @@ class TrackingService(threading.Thread):
             if now >= next_step:
                 with self._lock:
                     if self._algorithm is not None:
-                        observations = list(self._pending)
+                        raw_observations = list(self._pending)
                         self._pending.clear()
                         dt = max(now - last_step, 1e-4)
+                        now_ns = time.time_ns()
+                        gimbal_motion = {}
+                        if self.gimbal is not None:
+                            try:
+                                gimbal_motion = self.gimbal.motion_snapshot(now_ns=now_ns) or {}
+                            except Exception:
+                                gimbal_motion = {}
+                        motion = self._motion_gate.update(gimbal_motion, now_ns)
+                        observations, filter_report = self._observation_filter.apply(raw_observations, motion)
+                        self._defense_status = {"gimbal_motion": motion, "filter": filter_report}
+                        for key, value in filter_report.items():
+                            if isinstance(value, int) and not isinstance(value, bool):
+                                self._defense_totals[key] = self._defense_totals.get(key, 0) + value
                         try:
                             result = self._algorithm.update(observations, dt)
                             self._last_result = result
@@ -327,11 +358,21 @@ class TrackingService(threading.Thread):
                         speed = target.get("speed_m_s")
                         if not _finite_number(speed):
                             speed = None
+                        local_range = target.get("distance_m")
+                        if not _finite_number(local_range):
+                            local_range = math.hypot(float(x) - ox, float(y) - oy)
+                        local_angle = target.get("angle_deg")
+                        if not _finite_number(local_angle):
+                            yaw = pose.get("yaw_deg", 0.0)
+                            yaw = float(yaw) if _finite_number(yaw) else 0.0
+                            local_angle = math.degrees(math.atan2(float(x) - ox, float(y) - oy)) - yaw
+                            local_angle = ((local_angle + 180.0) % 360.0) - 180.0
                         self._pending.append(Observation(
                             radar_id=radar_id, x_m=float(x), y_m=float(y),
                             origin_x_m=ox, origin_y_m=oy,
                             radial_speed_m_s=(float(speed) if speed is not None else None),
                             slot=target.get("slot"), timestamp_ns=stamp,
+                            local_range_m=float(local_range), local_angle_deg=float(local_angle),
                         ))
                     except (TypeError, ValueError):
                         continue
