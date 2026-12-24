@@ -193,3 +193,10 @@
 - 验证：改动文件做 TypeScript 语法级检查；未在本次环境运行
   完整前端构建，树莓派更新后需 `cd frontend && npm run build`
   并刷新页面确认按键显示与切换效果。
+
+
+## 增补：前端云台方向测试模块（2026-12-24）
+
+- 需求：现场云台疑似逆着人转，雷达坐标与预测已验证正确，嫌疑为 `config.yaml` 的 `gimbal.direction` 符号；需要在前端直接测试 direction 是否正确。
+- 实现：`frontend/src/Monitor.tsx` 底部控制栏上方新增「云台方向测试」模块（左转 -30°/回中 0°/右转 +30°/停止/恢复自动跟随），`frontend/src/api.ts` 新增 `aimGimbal()`/`stopGimbal()` 调用既有 `POST /api/gimbal/aim`（hold_ms=5000）与 `POST /api/gimbal/stop`，恢复跟随走既有 `POST /api/gimbal/follow`；`backend/gimbal_service.py` 的 status 新增 `direction` 字段，前端同时显示 direction、target_bearing_deg、travel_deg。
+- 判定方法：点「右转 +30°」后云台应朝装置右侧转（方位角正值=装置右侧，舵机行程=135+direction×方位角）；若朝左侧转，说明 direction 符号反了，把 `config.yaml` 的 `gimbal.direction` 改为相反值并重启服务。手动瞄准会自动暂停自动跟随，测完点「恢复自动跟随」。

@@ -413,6 +413,32 @@ export default function Monitor({
       lock(false);
     }
   }
+  async function gimbalTest(action: "aim" | "stop" | "follow", bearing = 0) {
+    if (replay || busy || !s) return;
+    lock(true);
+    notify("");
+    try {
+      if (action === "aim") {
+        await api.aimGimbal(bearing, 5000);
+        notify(
+          "已命令云台瞄准方位角 " +
+            bearing +
+            "°（正值=装置右侧），自动跟随已暂停；请观察云台实际转向",
+        );
+      } else if (action === "stop") {
+        await api.stopGimbal();
+        notify("云台已停止，自动跟随保持暂停");
+      } else {
+        await api.setFollow(true);
+        notify("自动跟随已恢复");
+      }
+    } catch (e) {
+      notify("云台方向测试失败：" + (e as Error).message);
+    } finally {
+      await live.refresh();
+      lock(false);
+    }
+  }
   async function post(shoot: boolean) {
     if (replay || busy) return;
     lock(true);
@@ -567,6 +593,42 @@ export default function Monitor({
       {replay ? (
         <Timeline exp={exp} p={p} selection={selection} />
       ) : (
+        <>
+        <section className="gimbal-test" aria-label="云台方向测试">
+          <strong>云台方向测试</strong>
+          <span>
+            direction：
+            {s?.gimbal.direction == null ? "未知（需更新后端）" : s.gimbal.direction}
+            {" · "}目标方位角：
+            {s?.gimbal.target_bearing_deg == null
+              ? "—"
+              : s.gimbal.target_bearing_deg.toFixed(1) + "°"}
+            {" · "}舵机行程：
+            {s?.gimbal.travel_deg == null
+              ? "—"
+              : s.gimbal.travel_deg.toFixed(1) + "°"}
+          </span>
+          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", -30)}>
+            左转 -30°
+          </button>
+          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", 0)}>
+            回中 0°
+          </button>
+          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("aim", 30)}>
+            右转 +30°
+          </button>
+          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("stop")}>
+            停止
+          </button>
+          <button type="button" disabled={!s || busy} onClick={() => gimbalTest("follow")}>
+            恢复自动跟随
+          </button>
+          <small>
+            判定：点「右转 +30°」后云台应朝装置右侧转；若朝左侧转，说明
+            direction 符号反了，把 config.yaml 的 gimbal.direction
+            改为相反值并重启服务。手动瞄准会暂停自动跟随，测完点「恢复自动跟随」。
+          </small>
+        </section>
         <footer className="controls">
           {ids.map((id) => (
             <Info key={id} id={id} d={s?.radars[id]} name={"雷达 " + id} />
@@ -641,6 +703,7 @@ export default function Monitor({
           )}
           {s?.recording.error && <small>存储异常</small>}
         </footer>
+        </>
       )}
     </>
   );

@@ -80,6 +80,11 @@ export type TrackLive = {
   last_error?: string | null;
   latest: TrackResult | null;
 };
+export type GimbalState = Device & {
+  direction?: number;
+  travel_deg?: number | null;
+  target_bearing_deg?: number | null;
+};
 export type GimbalFollowState = {
   state: string;
   enabled: boolean;
@@ -96,7 +101,7 @@ export type Status = {
   geometry?: Geometry;
   radars: Partial<Record<ID, Device>>;
   camera: Device;
-  gimbal: Device;
+  gimbal: GimbalState;
   tracking?: TrackLive;
   gimbal_follow?: GimbalFollowState;
   recording: {

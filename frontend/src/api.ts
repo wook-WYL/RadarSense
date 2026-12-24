@@ -55,6 +55,13 @@ export const capture = () =>
   request<Photo>("camera/capture", undefined, "POST");
 export const setFollow = (enabled: boolean) =>
   request<Record<string, unknown>>("gimbal/follow", undefined, "POST", { enabled });
+export const aimGimbal = (bearing_deg: number, hold_ms = 5000) =>
+  request<Record<string, unknown>>("gimbal/aim", undefined, "POST", {
+    bearing_deg,
+    hold_ms,
+  });
+export const stopGimbal = () =>
+  request<Record<string, unknown>>("gimbal/stop", undefined, "POST");
 export const setTrackingMode = (mode: "single" | "multi") =>
   request<Record<string, unknown>>("tracking/mode", undefined, "POST", { mode });
 export const setTrackingAlgorithm = (algorithm: "B" | "D") =>

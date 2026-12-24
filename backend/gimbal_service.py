@@ -230,6 +230,7 @@ class GimbalService(threading.Thread):
                 "travel_deg": round(self._ctrl.travel_deg, 4),
                 "command_count": self._ctrl.command_count,
                 "target_bearing_deg": self._target_bearing,
+                "direction": self.cfg.direction,
                 "target_age_s": (now - self._target_updated) if self._target_updated is not None else None,
                 "ttl_ms": self.cfg.ttl_ms,
                 "stop_pending": self._stop_requested,
