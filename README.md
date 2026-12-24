@@ -177,3 +177,5 @@ yaw_b_deg: 0.0
 标定操作流程见
 [docs/DEPLOYMENT_AND_CALIBRATION.md](./docs/DEPLOYMENT_AND_CALIBRATION.md) §10。
 本分支未运行测试/未实机验证，合并前按问题记录中的验证清单执行。
+
+**2026-12-24 晚标定界面/算法补充审查**：向导现支持刷新恢复采集中倒计时、结果/录制状态持久化、步骤前置校验、开始录制后锁定点位计划、至少8完成点才可计算、提前完成/取消当前点/重置时停止服务端录制；重做步骤条/地图/指标卡/结果警告与响应式布局。离线工具与向导复用层改进：0.35m最密簇中位数+主簇inlier样本门槛、LM物理边界、时间窗重叠拒绝、绝对留出误差P90/AB留出对数、Jacobian条件数及参数合理性警告。结果页严格验收同时要求绝对留出误差中位<10cm/P90<20cm、A/B中位<15cm/P90<25cm且≥2个A/B留出对；**后端`/api/calibration/run` acceptance字段仍为旧A/B-only，apply仍信任客户端report（建议后续服务端保存report_id并重算验收）**，详见 [docs/ISSUES_AND_FIXES_2026-12-24.md](./docs/ISSUES_AND_FIXES_2026-12-24.md) 与部署文档§9.7。全量测试102项通过，前端重构建为`index-JDuMF8PY.js`/`index-Cq7tNif1.css`/`Calibration-bRchNPzc.js`。

@@ -236,18 +236,20 @@ version/date，残差与留出指标一并更新。
 3. 逐点采集：向导内开始/停止录制；逐点高亮，站定点「开始该点」，
    默认 30 s 到时自动完成（可调、可提前完成、可跳过/重采）。点位起止
    时间戳由后端时钟记录，与 frames.jsonl 同一时钟。
-4. 计算拟合：服务端拟合五参数并做留出验证，验收线为留出点 A/B
-   投影差中位数 <15 cm、P90 <25 cm。
-5. 结果与应用：展示参数与验收结论；「写入配置」把结果写入
-   config.yaml 的 geometry.calibration 段并 enabled: true，写入前自动
-   备份带时间戳的 config.yaml 副本，其他配置与注释不变；未达验收线
-   写入需二次确认。写入后必须重启服务生效，再按 9.3 做 S 形行走验收。
+4. 计算拟合：服务端拟合五参数并做留出验证。**晚间优化后结果页严格验收**同时要求：绝对留出误差中位数<10cm、P90<20cm；A/B 投影差中位数<15cm、P90<25cm；至少2个同时有A/B的留出对。注意后端 `/api/calibration/run` 返回的 `acceptance` 字段仍是旧 A/B-only 规则，前端用新增的绝对误差指标另行审查；合并前应把后端规则同步。
+5. 结果与应用：展示绝对/A-B误差指标、总残差、逐雷达参数与残差max/σr/σθ/条件数/警告；「写入配置」把结果写入 config.yaml 的 geometry.calibration 段并 enabled: true，写入前自动备份带时间戳 config.yaml 副本，其他配置与注释不变；未通过严格验收时按钮标红并二次确认。写入后必须重启服务生效，再按 9.3 做 S 形行走验收。
 
-向导状态存浏览器 localStorage，点位窗口同时存录制会话目录的
-calibration_points.json，刷新页面不丢已采数据。相关接口：
-GET /api/calibration/now、POST/GET /api/calibration/points、
-POST /api/calibration/run、POST /api/calibration/apply，均在 /api/ 下，
-受可选 RADARSENSE_TOKEN 鉴权覆盖。离线工具流程（9.2/9.3）继续可用。
+向导状态（含计算结果/是否录制）存浏览器 localStorage，点位窗口同时存录制会话目录的 `calibration_points.json`；刷新后按 `start_ns+durationS` 与后端时钟恢复采集中倒计时，超时按原截止时间收尾。相关接口：`GET /api/calibration/now`、`POST/GET /api/calibration/points`、`POST /api/calibration/run`、`POST /api/calibration/apply`，均在 `/api/` 下，受可选 `RADARSENSE_TOKEN` 鉴权覆盖。离线工具流程（9.2/9.3）继续可用。
+
+### 9.7 标定算法审查与向导界面优化（2026-12-24 晚）
+
+完整审查记录见 [ISSUES_AND_FIXES_2026-12-24.md](./ISSUES_AND_FIXES_2026-12-24.md) 晚间补充；摘要：
+
+- **算法合理但原验收不充分**：每雷达5参数(tx,ty,yaw,range_scale,range_bias)的绝对标定思路成立；但原验收仅 A/B 互差，两台雷达一起偏到同一错误全局位置仍可能通过。工具现增加绝对留出误差 P90/中位数及至少2组 A/B 留出对；前端结果页按绝对中位<10cm/P90<20cm + A/B中位<15cm/P90<25cm + ≥2对严格判定。**后端 acceptance 仍旧规则（未改）**，需合并前同步。
+- **已改的数值稳健性**：`robust_median` 先找0.35m邻域最密簇再取簇内中位（避免操作者+鬼影两簇之间取平均）；`min_samples`要求主簇 inlier 数而非全部原始点；LM每步裁剪到与geometry一致的物理边界；新增列归一化Jacobian条件数与 yaw/位置/scale/bias/残差合理性警告并在结果页显示。重叠真值时间窗由工具 `load_points` 拒绝；Web保存点接口本身尚未提前拒绝，但计算会失败。
+- **未改的高风险项**：`/api/calibration/apply` 仍接收客户端完整 report 并信任其中 `acceptance.accepted`/指标（虽限制参数范围），可信网络内可伪造。建议后续服务端保存 `/run` 报告、用不可猜 report_id 应用并服务端重算验收；当前向导不是安全边界，需可信局域网/token。另 `range_scale/range_bias` 为经验线性模型，需多点多距离验证；条件数差/警告时应补点而非写入。
+- **界面优化**：重做步骤条/卡片/当前几何/检查清单/网格地图/会话栏/指标卡/结果警告/响应式表格；未满足条件步骤禁用；开始录制锁定点位计划；至少8完成点才可计算；报告与录制状态持久化；刷新恢复倒计时；取消当前点/提前完成；重置会先停服务端录制；结果展示绝对/A-B误差、限值、条件数/警告、备份重启，未过严格验收需二次确认。
+- 测试：全量 `python -m unittest discover -s tests -v` → **102 tests OK**；`npm run check`/`npm run build`通过；新前端资源 `index-JDuMF8PY.js`/`index-Cq7tNif1.css`/`Calibration-bRchNPzc.js`。工作区原 `gimbal.direction: -1` 未改动/未纳入代码提交。实机标定流程/刷新恢复/真实数据拟合仍需现场验证，不能以单测替代。
 
 ## 10. 云台近距离干扰抑制：机械配套、四层防御与验收（2026-12-24，分支 `fix/gimbal-near-interference-tracking`）
 
