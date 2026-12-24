@@ -13,18 +13,43 @@ def decode(v):
     return (v & 0x7fff) if v & 0x8000 else -(v & 0x7fff)
 
 
+# Plausibility limits for one LD2450 target.  Nominal sector is +-60 deg /
+# 6 m; small margins keep edge detections while dropping decode artefacts
+# (behind-radar points, impossible ranges/speeds) before tracking.
+MAX_RANGE_M = 6.5
+MAX_ANGLE_DEG = 65.0
+MAX_SPEED_M_S = 10.0
+
+
+def plausible(x_m, y_m, speed_m_s):
+    if y_m < 0:
+        return False
+    if math.hypot(x_m, y_m) > MAX_RANGE_M:
+        return False
+    if abs(math.degrees(math.atan2(x_m, y_m))) > MAX_ANGLE_DEG:
+        return False
+    if abs(speed_m_s) > MAX_SPEED_M_S:
+        return False
+    return True
+
+
 def parse(raw):
     targets = []
+    rejected = 0
     for slot, values in enumerate(struct.iter_unpack("<4H", raw[4:28]), 1):
         if not any(values):
             continue
         x, y, speed = map(decode, values[:3])
+        if not plausible(x/1000, y/1000, speed/100):
+            rejected += 1
+            continue
         targets.append(dict(slot=slot, valid=True, x_mm=x, y_mm=y,
                             x_m=x/1000, y_m=y/1000, speed_cm_s=speed,
                             speed_m_s=speed/100, resolution_mm=values[3],
                             distance_m=math.hypot(x, y)/1000,
                             angle_deg=math.degrees(math.atan2(x, y))))
-    return dict(raw_frame=raw.hex(" ").upper(), targets=targets, target_count=len(targets))
+    return dict(raw_frame=raw.hex(" ").upper(), targets=targets,
+                target_count=len(targets), rejected_targets=rejected)
 
 
 class Parser:
@@ -115,7 +140,12 @@ class Radar(Worker):
                     self.info["skipped_bytes"] = base + parser.skipped
                 for frame in frames:
                     last = time.monotonic()
-                    frame.update(radar_id=self.cfg["id"], frame_id=self.info["frames"]+1)
+                    # Stamp at parse time (closest to serial arrival), not
+                    # later under the storage lock.  Wall clock for records,
+                    # monotonic for intervals/relative time.
+                    frame.update(radar_id=self.cfg["id"], frame_id=self.info["frames"]+1,
+                                 timestamp_ns=time.time_ns(),
+                                 monotonic_ns=time.monotonic_ns())
                     self.store.receive(frame)
                     with self.lock:
                         self.latest = frame

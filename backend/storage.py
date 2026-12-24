@@ -107,10 +107,13 @@ class Store:
         if pose:
             for target in frame["targets"]:
                 target.update(project(target, pose))
-        # Serialize timestamps and writes across both readers.
+        # Serialize writes across both readers.  Keep the arrival timestamp
+        # stamped by the radar thread; only fill it in for legacy frames.
         with self.lock:
-            frame.update(timestamp_ns=time.time_ns(),
-                         relative_time_ms=(time.monotonic_ns()-self.origin)/1e6)
+            if not frame.get("timestamp_ns"):
+                frame["timestamp_ns"] = time.time_ns()
+            mono = frame.get("monotonic_ns") or time.monotonic_ns()
+            frame["relative_time_ms"] = (mono-self.origin)/1e6
             if self.current:
                 try:
                     self.file.write(json.dumps(frame)+"\n")

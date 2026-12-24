@@ -10,11 +10,12 @@ from typing import Annotated
 
 import uvicorn
 import yaml
-from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auth import configured_token, token_authorized
 from .camera import Camera
 from .geometry import geometry
 from .gimbal import GimbalError
@@ -83,6 +84,23 @@ def create_app(cfg):
 
     store = camera = radars = gimbal = tracking = gimbal_follow = None
     app = FastAPI(title="RadarSense", lifespan=lifespan)
+    api_token = configured_token()
+
+    @app.middleware("http")
+    async def require_token(request: Request, call_next):
+        # Optional shared-token auth (RADARSENSE_TOKEN).  Unset = legacy
+        # trusted-LAN behaviour.  /api/health stays open for liveness checks.
+        if api_token and request.url.path.startswith("/api/") \
+                and request.url.path != "/api/health":
+            if not token_authorized(api_token,
+                                    request.headers.get("authorization"),
+                                    request.query_params.get("token")):
+                return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    def ws_authorized(ws):
+        return token_authorized(api_token, ws.headers.get("authorization"),
+                                ws.query_params.get("token"))
     origins = cfg["server"].get("origins", [])
     if origins:
         if "*" in origins:
@@ -249,6 +267,9 @@ def create_app(cfg):
 
     @app.websocket("/ws/radar")
     async def websocket(ws: WebSocket):
+        if not ws_authorized(ws):
+            await ws.close(code=1008)
+            return
         origin = ws.headers.get("origin")
         if origin and origin not in origins and origin != "http://"+ws.headers.get("host",""):
             await ws.close(code=1008)
@@ -272,6 +293,9 @@ def create_app(cfg):
 
     @app.websocket("/ws/tracking")
     async def websocket_tracking(ws: WebSocket):
+        if not ws_authorized(ws):
+            await ws.close(code=1008)
+            return
         origin = ws.headers.get("origin")
         if origin and origin not in origins and origin != "http://"+ws.headers.get("host",""):
             await ws.close(code=1008)

@@ -1,0 +1,32 @@
+# RadarSense systemd unit template.
+#
+# This file is NOT installed automatically.  To enable autostart on the Pi:
+#   1. Adjust User, WorkingDirectory and the venv path below to the real
+#      deployment (defaults match docs/DEPLOYMENT_AND_CALIBRATION.md).
+#   2. sudo cp deploy/radarsense.service /etc/systemd/system/
+#   3. sudo systemctl daemon-reload
+#   4. sudo systemctl enable --now radarsense
+#   5. systemctl status radarsense && curl -fsS http://127.0.0.1:8100/api/health
+#
+# Optional API token: create /etc/radarsense.env (chmod 600) containing
+#   RADARSENSE_TOKEN=<long random string>
+# and uncomment EnvironmentFile below.  See docs/ISSUES_AND_FIXES_2026-12-24.md
+# for the frontend limitation before enabling the token.
+[Unit]
+Description=RadarSense dual LD2450 radar / camera / gimbal backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wook
+WorkingDirectory=/home/wook/RadarSense
+# EnvironmentFile=/etc/radarsense.env
+ExecStart=/home/wook/.venvs/radarsense/bin/python -m backend.main
+Restart=on-failure
+RestartSec=3
+# Serial/camera device access comes from the dialout/video groups of User.
+SupplementaryGroups=dialout video
+
+[Install]
+WantedBy=multi-user.target
